@@ -6,7 +6,6 @@ import {
   Sparkles,
   Users,
   UserPlus,
-  Settings,
   History,
   Download,
   Copy,
@@ -20,19 +19,14 @@ import {
   CheckCircle2,
   FileText,
   Volume2,
-  BookOpen,
   Scissors,
   ExternalLink,
-  Key,
-  FolderOpen,
-  Zap,
 } from 'lucide-react';
 
 import {
   AVAILABLE_MODELS,
   loadSettings,
   saveSettings,
-  parseQuickSetupBundle,
   getAllSpeakers,
   saveSpeakerProfile,
   deleteSpeakerProfile,
@@ -44,8 +38,6 @@ import {
   saveHistoryItem,
   deleteHistoryItem,
   replaceUnknownSpeakerInHistory,
-  DEFAULT_TERMINOLOGY_DICT,
-  DEFAULT_MINUTES_TEMPLATE,
 } from './utils/storage.js';
 
 import {
@@ -67,14 +59,13 @@ import {
   transcribeAudioChunk,
   generateHierarchicalMinutesFromTranscript,
   extractUnknownSpeakersFromTranscript,
-  callGeminiGenerateContentWithRetry,
 } from './utils/geminiClient.js';
 
 export default function App() {
   // ============================================================================
-  // ステート管理
+  // ステート管理（設定UIなし・開いた瞬間から自動認証）
   // ============================================================================
-  const [activeTab, setActiveTab] = useState('pipeline'); // 'pipeline' | 'speakers' | 'history' | 'settings'
+  const [activeTab, setActiveTab] = useState('pipeline'); // 'pipeline' | 'speakers' | 'history'
   const [settings, setSettings] = useState(() => loadSettings());
   const [speakers, setSpeakers] = useState([]);
   const [selectedMemberNames, setSelectedMemberNames] = useState([]);
@@ -122,39 +113,23 @@ export default function App() {
   // 未知の話者クイック登録用フォーム状態
   const [quickRegInputs, setQuickRegInputs] = useState({});
 
-  // 設定タブ用一時状態
-  const [quickSetupCode, setQuickSetupCode] = useState('');
-  const [showApiKey, setShowApiKey] = useState(false);
-  const [isTestingApi, setIsTestingApi] = useState(false);
-  const [newTermWrong, setNewTermWrong] = useState('');
-  const [newTermCorrect, setNewTermCorrect] = useState('');
-  const [newTermNote, setNewTermNote] = useState('');
-
   // ============================================================================
-  // 初期ロード & URLハッシュからのワンクリック初期設定自動取り込み
+  // 初期ロード
   // ============================================================================
   useEffect(() => {
     refreshSpeakersAndHistory();
-
-    // URLハッシュ (#setup=...) があればブラウザ内で自動インポートし、URLから消去する
-    const hash = window.location.hash || '';
-    if (hash.startsWith('#setup=')) {
-      const encoded = decodeURIComponent(hash.slice('#setup='.length));
-      try {
-        const merged = parseQuickSetupBundle(encoded, loadSettings());
-        setSettings(merged);
-        saveSettings(merged);
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        showToast('⚡ ワンクリック初期設定（APIキー＆Googleドライブ認証情報）を自動登録しました！');
-      } catch (err) {
-        console.warn('URLハッシュ設定の読み込みに失敗:', err);
-      }
-    }
   }, []);
 
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
+
+  // Googleドライブモードに切り替えた際、まだ一覧が空なら自動的に最新ファイル一覧を取得
+  useEffect(() => {
+    if (inputMode === 'gdrive' && gdriveSearchResults.length === 0 && !isGdriveLoading) {
+      handleSearchDriveFiles();
+    }
+  }, [inputMode]);
 
   async function refreshSpeakersAndHistory() {
     try {
@@ -171,7 +146,7 @@ export default function App() {
     setSuccessNotice(msg);
     setTimeout(() => {
       setSuccessNotice((prev) => (prev === msg ? '' : prev));
-    }, 5000);
+    }, 4500);
   }
 
   // 音声ファイル変更時にObjectURLとメタデータを更新
@@ -196,10 +171,6 @@ export default function App() {
     [rawTranscript]
   );
 
-  const isDriveConfigured = Boolean(
-    (settings.gdriveRefreshToken && settings.gdriveClientSecret) || settings.gdriveAccessToken
-  );
-
   // ============================================================================
   // オーディオプレイヤー操作
   // ============================================================================
@@ -222,36 +193,12 @@ export default function App() {
   }
 
   // ============================================================================
-  // Googleドライブ接続（ポップアップ不要・バックグラウンド自動トークン更新）
+  // Googleドライブ操作（内蔵トークンで完全自動認証）
   // ============================================================================
-  async function getActiveDriveToken(forceRefresh = false) {
-    try {
-      const token = await ensureValidDriveAccessToken(
-        settings,
-        (updatedFields) => {
-          setSettings((prev) => ({ ...prev, ...updatedFields }));
-        },
-        forceRefresh
-      );
-      return token;
-    } catch (err) {
-      if (String(err.message).includes('NEED_QUICK_SETUP')) {
-        setActiveTab('settings');
-      }
-      throw err;
-    }
-  }
-
-  async function handleConnectGoogleDriveButton() {
-    setErrorMessage('');
-    try {
-      const token = await getActiveDriveToken(true);
-      if (token) {
-        showToast('Googleドライブとの接続（トークン自動更新）を確認しました！');
-      }
-    } catch (err) {
-      setErrorMessage(err.message.replace('NEED_QUICK_SETUP: ', ''));
-    }
+  async function getActiveDriveToken() {
+    return await ensureValidDriveAccessToken(settings, (updatedFields) => {
+      setSettings((prev) => ({ ...prev, ...updatedFields }));
+    });
   }
 
   async function handleSearchDriveFiles() {
@@ -265,11 +212,8 @@ export default function App() {
         settings.gdriveInputFolderId
       );
       setGdriveSearchResults(files);
-      if (files.length === 0) {
-        setErrorMessage(`Googleドライブ内に "${gdriveQuery}" に一致するファイルが見つかりませんでした。`);
-      }
     } catch (err) {
-      setErrorMessage(err.message.replace('NEED_QUICK_SETUP: ', ''));
+      setErrorMessage(err.message);
     } finally {
       setIsGdriveLoading(false);
     }
@@ -291,7 +235,7 @@ export default function App() {
       setStatusMessage('');
       showToast(`Googleドライブから "${file.name}" を読み込みました！`);
     } catch (err) {
-      setErrorMessage(err.message.replace('NEED_QUICK_SETUP: ', ''));
+      setErrorMessage(err.message);
     } finally {
       setIsGdriveLoading(false);
     }
@@ -323,49 +267,8 @@ export default function App() {
       showToast(`Googleドライブへ "${uploaded.name}" を保存しました！`);
     } catch (err) {
       setStatusMessage('');
-      setErrorMessage(err.message.replace('NEED_QUICK_SETUP: ', ''));
-    }
-  }
-
-  // ============================================================================
-  // ワンクリック初期設定コード / token.json 取り込みハンドラ
-  // ============================================================================
-  async function handleApplyQuickSetupCode(rawStr) {
-    setErrorMessage('');
-    try {
-      const merged = parseQuickSetupBundle(rawStr, settings);
-      setSettings(merged);
-      saveSettings(merged);
-      setQuickSetupCode('');
-
-      // もしリフレッシュトークンが含まれていればその場で最新アクセストークンを取得して検証
-      if (merged.gdriveRefreshToken && merged.gdriveClientId && merged.gdriveClientSecret) {
-        const token = await ensureValidDriveAccessToken(
-          merged,
-          (updatedFields) => {
-            setSettings((prev) => ({ ...prev, ...updatedFields }));
-          },
-          true
-        );
-        if (token) {
-          showToast('⚡ APIキーとGoogleドライブ自動認証設定が完了し、ドライブ接続に成功しました！');
-          return;
-        }
-      }
-      showToast('⚡ 設定を取り込みました！');
-    } catch (err) {
       setErrorMessage(err.message);
     }
-  }
-
-  function handleImportTokenJsonFile(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      handleApplyQuickSetupCode(String(reader.result || ''));
-    };
-    reader.readAsText(file, 'utf-8');
   }
 
   // ============================================================================
@@ -374,12 +277,6 @@ export default function App() {
   async function handleRunFullPipeline() {
     setErrorMessage('');
     setDriveUploadedInfo(null);
-
-    if (!settings.apiKey || !settings.apiKey.trim()) {
-      setErrorMessage('Gemini APIキーが未設定です。「ルール・用語辞書 & 設定」タブで設定してください。');
-      setActiveTab('settings');
-      return;
-    }
 
     if (!audioFile) {
       setErrorMessage('音声ファイルを選択するか、Googleドライブから読み込んでください。');
@@ -472,7 +369,7 @@ export default function App() {
           );
         }
 
-        allPartsTexts.push(`${partHeader}\n{chunkTranscript}\n`.replace('{chunkTranscript}', chunkTranscript));
+        allPartsTexts.push(`${partHeader}\n${chunkTranscript}\n`);
 
         const currentCombined = [
           `# 全文文字起こしログ: ${audioFile.name}`,
@@ -535,15 +432,10 @@ export default function App() {
         rawTranscript: finalRawText,
         interimSummary: generatedInterim,
         finalMinutes: generatedFinal,
-        modelUsed: `${settings.transcribeModel} / ${settings.summaryModel}`,
+        modelUsed: settings.transcribeModel,
       });
       setCurrentHistoryId(savedRecord.id);
       await refreshSpeakersAndHistory();
-
-      // 6. 自動Googleドライブアップロード設定が有効な場合
-      if ((settings.autoUploadToDrive || settings.gdriveOutputFolderId) && isDriveConfigured) {
-        await handleUploadMinutesToDrive(generatedFinal, savedRecord.title);
-      }
 
       setStatusMessage('');
       showToast('全文文字起こしと議事録の生成が完了しました！');
@@ -758,24 +650,6 @@ export default function App() {
     reader.readAsText(file, 'utf-8');
   }
 
-  async function handleTestApiKey() {
-    setErrorMessage('');
-    setIsTestingApi(true);
-    try {
-      const res = await callGeminiGenerateContentWithRetry({
-        apiKey: settings.apiKey.trim(),
-        modelId: settings.transcribeModel,
-        parts: [{ text: '接続確認テストです。「OK」とだけ返答してください。' }],
-        maxRetries: 1,
-      });
-      showToast(`API疎通成功 (${settings.transcribeModel}): ${res.slice(0, 30)}`);
-    } catch (err) {
-      setErrorMessage(`API疎通エラー: ${err.message}`);
-    } finally {
-      setIsTestingApi(false);
-    }
-  }
-
   // ============================================================================
   // UI レンダリング
   // ============================================================================
@@ -803,40 +677,44 @@ export default function App() {
             </div>
           </div>
 
-          {/* ステータスバッジ＆Googleドライブ接続 */}
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1.5">
+          {/* モデル切替＆ステータス表示 */}
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700">
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-              モデル: <strong className="text-white">{settings.transcribeModel}</strong>
-            </span>
+              <span className="text-slate-400">AIモデル:</span>
+              <select
+                value={settings.transcribeModel}
+                onChange={(e) => {
+                  const m = e.target.value;
+                  setSettings((prev) => ({
+                    ...prev,
+                    transcribeModel: m,
+                    summaryModel: m,
+                  }));
+                }}
+                className="bg-transparent text-white font-semibold focus:outline-none cursor-pointer"
+              >
+                {AVAILABLE_MODELS.map((m) => (
+                  <option key={m.id} value={m.id} className="bg-slate-900 text-white">
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1.5">
+            <span className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-emerald-400" />
               記憶話者: <strong className="text-white">{speakers.length}名</strong>
             </span>
-
-            <button
-              type="button"
-              onClick={handleConnectGoogleDriveButton}
-              className={`px-3 py-1 rounded-lg border flex items-center gap-1.5 font-medium transition cursor-pointer ${
-                isDriveConfigured
-                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
-                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              {isDriveConfigured ? 'Googleドライブ自動認証済' : 'Googleドライブ設定'}
-            </button>
           </div>
         </div>
 
-        {/* ナビゲーションタブ */}
+        {/* ナビゲーションタブ（3タブ構成・設定タブ廃止） */}
         <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto">
           {[
             { id: 'pipeline', label: '議事録生成パイプライン', icon: Sparkles },
             { id: 'speakers', label: `話者記憶・声紋管理 (${speakers.length})`, icon: Users },
             { id: 'history', label: `生成履歴 (${historyItems.length})`, icon: History },
-            { id: 'settings', label: 'ルール・用語辞書 & 設定', icon: Settings },
           ].map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -956,7 +834,10 @@ export default function App() {
                         type="text"
                         value={gdriveQuery}
                         onChange={(e) => setGdriveQuery(e.target.value)}
-                        placeholder="ドライブ共有URL / ファイルID / ファイル名（空欄で検索すると最新一覧）"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSearchDriveFiles();
+                        }}
+                        placeholder="ドライブ共有URL / ファイルID / ファイル名"
                         className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500"
                       />
                       <button
@@ -966,22 +847,28 @@ export default function App() {
                         className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         <Cloud className="w-4 h-4" />
-                        直接取得
+                        取得
                       </button>
                       <button
                         type="button"
                         disabled={isGdriveLoading}
                         onClick={handleSearchDriveFiles}
                         className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
-                        title="ドライブ内を検索して一覧表示"
                       >
                         <Search className="w-4 h-4" />
-                        一覧検索
+                        検索
                       </button>
                     </div>
 
+                    {isGdriveLoading && (
+                      <div className="text-xs text-indigo-300 flex items-center gap-2 py-1">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        Googleドライブと通信中...
+                      </div>
+                    )}
+
                     {gdriveSearchResults.length > 0 && (
-                      <div className="max-h-44 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 divide-y divide-slate-800/80 text-xs">
+                      <div className="max-h-48 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 divide-y divide-slate-800/80 text-xs">
                         {gdriveSearchResults.map((f) => (
                           <div
                             key={f.id}
@@ -1145,7 +1032,7 @@ export default function App() {
                       onChange={(e) => setForceRetranscribe(e.target.checked)}
                       className="accent-indigo-500"
                     />
-                    途中再開キャッシュを無視して最初から実行
+                    最初から再実行
                   </label>
                 </div>
 
@@ -1829,335 +1716,6 @@ export default function App() {
               </div>
             )}
           </section>
-        )}
-
-        {/* ==================================================================
-            タブ4: ルール・用語辞書 & 設定
-           ================================================================== */}
-        {activeTab === 'settings' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* 左カラム: ワンクリック初期設定 & Gemini API / Googleドライブ設定 */}
-            <div className="lg:col-span-6 space-y-5">
-              {/* ⚡ ワンクリック初期設定カード */}
-              <section className="p-5 rounded-2xl bg-gradient-to-br from-indigo-950/70 to-slate-900 border border-indigo-500/40 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-indigo-300 flex items-center gap-2">
-                    <Zap className="w-4 h-4 text-amber-400" />
-                    ワンクリック初期設定（APIキー＋Googleドライブ一括登録）
-                  </h2>
-                  <label className="px-3 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 text-xs font-medium cursor-pointer border border-indigo-500/40">
-                    token.json ファイルを選択
-                    <input
-                      type="file"
-                      accept=".json"
-                      className="hidden"
-                      onChange={handleImportTokenJsonFile}
-                    />
-                  </label>
-                </div>
-                <p className="text-xs text-slate-300">
-                  初期設定コード（またはプロジェクト内の <code className="text-amber-300">token.json</code> の中身）を貼り付けて「一括適用」を押すと、ポップアップ画面なしでGoogleドライブとGemini APIへ自動接続されます。
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={quickSetupCode}
-                    onChange={(e) => setQuickSetupCode(e.target.value)}
-                    placeholder="初期設定コード または token.json の内容を貼り付け"
-                    className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-indigo-500/40 text-xs font-mono text-white"
-                  />
-                  <button
-                    type="button"
-                    disabled={!quickSetupCode.trim()}
-                    onClick={() => handleApplyQuickSetupCode(quickSetupCode)}
-                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-bold text-white cursor-pointer shrink-0"
-                  >
-                    一括適用
-                  </button>
-                </div>
-              </section>
-
-              {/* Gemini API & モデル設定 */}
-              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
-                <h2 className="text-base font-bold text-white flex items-center gap-2">
-                  <Key className="w-4 h-4 text-amber-400" />
-                  Gemini API キー & Gemini 4 モデル設定
-                </h2>
-
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Gemini API Key（ブラウザの localStorage に安全に保存されます）
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type={showApiKey ? 'text' : 'password'}
-                      value={settings.apiKey}
-                      onChange={(e) => setSettings((p) => ({ ...p, apiKey: e.target.value }))}
-                      placeholder="AIza... または AQ...."
-                      className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm font-mono text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKey((v) => !v)}
-                      className="px-3 py-2 rounded-xl bg-slate-800 text-xs text-slate-300 cursor-pointer"
-                    >
-                      {showApiKey ? '隠す' : '表示'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isTestingApi || !settings.apiKey}
-                      onClick={handleTestApiKey}
-                      className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white cursor-pointer"
-                    >
-                      疎通テスト
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      音声文字起こし・話者分離モデル
-                    </label>
-                    <select
-                      value={settings.transcribeModel}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, transcribeModel: e.target.value }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
-                    >
-                      {AVAILABLE_MODELS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      階層型要約・議事録構造化モデル
-                    </label>
-                    <select
-                      value={settings.summaryModel}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, summaryModel: e.target.value }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
-                    >
-                      {AVAILABLE_MODELS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      分割チャンク秒数（デフォルト: 1200秒 = 20分）
-                    </label>
-                    <input
-                      type="number"
-                      min={60}
-                      max={3600}
-                      value={settings.chunkDurationSec}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, chunkDurationSec: Number(e.target.value) }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      無音チャンクスキップ閾値 (KB)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={settings.silenceThresholdKb}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, silenceThresholdKb: Number(e.target.value) }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                </div>
-              </section>
-
-              {/* Googleドライブ API 連携設定 */}
-              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-white flex items-center gap-2">
-                    <FolderOpen className="w-4 h-4 text-emerald-400" />
-                    Googleドライブ連携設定
-                  </h2>
-                  <span
-                    className={`text-xs px-2 py-0.5 rounded ${
-                      isDriveConfigured
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'bg-slate-800 text-slate-400'
-                    }`}
-                  >
-                    {isDriveConfigured ? '自動更新トークン登録済' : '未登録'}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      入力検索フォルダID (GDRIVE_INPUT_FOLDER_ID)
-                    </label>
-                    <input
-                      type="text"
-                      value={settings.gdriveInputFolderId}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, gdriveInputFolderId: e.target.value }))
-                      }
-                      placeholder="空欄時はマイドライブ全体"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      議事録保存先フォルダID (GDRIVE_OUTPUT_FOLDER_ID)
-                    </label>
-                    <input
-                      type="text"
-                      value={settings.gdriveOutputFolderId}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, gdriveOutputFolderId: e.target.value }))
-                      }
-                      placeholder="空欄時はマイドライブ直下"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-white"
-                    />
-                  </div>
-                </div>
-              </section>
-            </div>
-
-            {/* 右カラム: 用語補正辞書 & 議事録テンプレート編集 */}
-            <div className="lg:col-span-6 space-y-5">
-              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-white flex items-center gap-2">
-                    <BookOpen className="w-4 h-4 text-indigo-400" />
-                    専門用語・固有名詞の誤変換補正辞書
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSettings((p) => ({ ...p, terminologyDict: DEFAULT_TERMINOLOGY_DICT }))
-                    }
-                    className="text-xs text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    初期値に戻す
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <input
-                    type="text"
-                    value={newTermWrong}
-                    onChange={(e) => setNewTermWrong(e.target.value)}
-                    placeholder="誤変換例（例: ポック）"
-                    className="sm:col-span-4 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
-                  />
-                  <input
-                    type="text"
-                    value={newTermCorrect}
-                    onChange={(e) => setNewTermCorrect(e.target.value)}
-                    placeholder="正しい表記（例: PoC）"
-                    className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
-                  />
-                  <input
-                    type="text"
-                    value={newTermNote}
-                    onChange={(e) => setNewTermNote(e.target.value)}
-                    placeholder="備考・文脈"
-                    className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!newTermWrong.trim() || !newTermCorrect.trim()) return;
-                      setSettings((p) => ({
-                        ...p,
-                        terminologyDict: [
-                          ...p.terminologyDict,
-                          {
-                            wrong: newTermWrong.trim(),
-                            correct: newTermCorrect.trim(),
-                            note: newTermNote.trim(),
-                          },
-                        ],
-                      }));
-                      setNewTermWrong('');
-                      setNewTermCorrect('');
-                      setNewTermNote('');
-                    }}
-                    className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    追加
-                  </button>
-                </div>
-
-                <div className="max-h-52 overflow-y-auto divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950 text-xs">
-                  {settings.terminologyDict.map((d, idx) => (
-                    <div key={idx} className="p-2.5 flex items-center justify-between gap-2">
-                      <div>
-                        <span className="text-rose-300">{d.wrong}</span>
-                        <span className="mx-2 text-slate-500">→</span>
-                        <strong className="text-emerald-300">{d.correct}</strong>
-                        {d.note && <span className="ml-2 text-slate-500">({d.note})</span>}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSettings((p) => ({
-                            ...p,
-                            terminologyDict: p.terminologyDict.filter((_, i) => i !== idx),
-                          }))
-                        }
-                        className="text-slate-500 hover:text-rose-400 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-white flex items-center gap-2">
-                    <FileText className="w-4 h-4 text-indigo-400" />
-                    議事録出力テンプレート (minutes_template.md)
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSettings((p) => ({ ...p, minutesTemplate: DEFAULT_MINUTES_TEMPLATE }))
-                    }
-                    className="text-xs text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    初期テンプレートに戻す
-                  </button>
-                </div>
-                <textarea
-                  value={settings.minutesTemplate}
-                  onChange={(e) =>
-                    setSettings((p) => ({ ...p, minutesTemplate: e.target.value }))
-                  }
-                  rows={10}
-                  className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-                />
-              </section>
-            </div>
-          </div>
         )}
       </main>
     </div>
