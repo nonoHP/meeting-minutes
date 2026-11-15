@@ -307,3 +307,394 @@ export async function extractVoiceSample12Sec(
     sizeKb: wavBlob.size / 1024,
   };
 }
+
+// FFmpeg シングルトンインスタンス（初回2分割時にオンデマンドロード）
+let cachedFfmpegInstance = null;
+let cachedFfmpegLoadPromise = null;
+
+async function getLoadedFfmpeg(onProgress = () => {}) {
+  if (cachedFfmpegInstance && cachedFfmpegInstance.loaded) {
+    return cachedFfmpegInstance;
+  }
+  if (cachedFfmpegLoadPromise) {
+    return cachedFfmpegLoadPromise;
+  }
+
+  cachedFfmpegLoadPromise = (async () => {
+    const [{ FFmpeg }, { toBlobURL }] = await Promise.all([
+      import('@ffmpeg/ffmpeg'),
+      import('@ffmpeg/util'),
+    ]);
+
+    const ffmpeg = new FFmpeg();
+    const cdnBases = [
+      'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
+      'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
+    ];
+
+    let lastErr = null;
+    for (const baseURL of cdnBases) {
+      try {
+        onProgress('音声分割エンジン (FFmpeg WASM) を読み込み中...');
+        const [coreURL, wasmURL] = await Promise.all([
+          toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
+          toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+        ]);
+        await ffmpeg.load({ coreURL, wasmURL });
+        cachedFfmpegInstance = ffmpeg;
+        return ffmpeg;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`FFmpeg CDN (${baseURL}) からのロードに失敗:`, err);
+      }
+    }
+
+    throw lastErr || new Error('FFmpeg WASM の読み込みに失敗しました。');
+  })();
+
+  try {
+    return await cachedFfmpegLoadPromise;
+  } catch (err) {
+    cachedFfmpegLoadPromise = null;
+    throw err;
+  }
+}
+
+function parseAudioNameParts(fileName, mimeType) {
+  const raw = String(fileName || 'audio.m4a');
+  const dotIdx = raw.lastIndexOf('.');
+  let baseName = dotIdx > 0 ? raw.slice(0, dotIdx) : raw;
+  let ext = dotIdx > 0 ? raw.slice(dotIdx).toLowerCase() : '';
+
+  const supportedExts = ['.m4a', '.mp3', '.wav', '.aac', '.ogg', '.opus', '.flac', '.webm', '.mp4'];
+  if (!supportedExts.includes(ext)) {
+    const mime = String(mimeType || '').toLowerCase();
+    if (mime.includes('mpeg') || mime.includes('mp3')) ext = '.mp3';
+    else if (mime.includes('wav')) ext = '.wav';
+    else if (mime.includes('ogg')) ext = '.ogg';
+    else if (mime.includes('webm')) ext = '.webm';
+    else if (mime.includes('aac')) ext = '.aac';
+    else ext = '.m4a';
+  }
+
+  const mimeMap = {
+    '.m4a': 'audio/mp4',
+    '.mp4': 'audio/mp4',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.aac': 'audio/aac',
+    '.ogg': 'audio/ogg',
+    '.opus': 'audio/opus',
+    '.flac': 'audio/flac',
+    '.webm': 'audio/webm',
+  };
+
+  return {
+    baseName,
+    ext,
+    outMime: mimeType || mimeMap[ext] || 'application/octet-stream',
+  };
+}
+
+function parseDurationFromFfmpegLogs(logs) {
+  for (const line of logs) {
+    const m = String(line).match(/Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
+    if (m) {
+      return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+    }
+  }
+  return 0;
+}
+
+/**
+ * アップロード済み音声ファイルを前半・後半の2ファイルに分割する。
+ * 1. FFmpeg WASM (-c:a copy) により元形式のまま高速・無劣化で2分割（WORKERFSで大容量対応）
+ * 2. コピー分割非対応形式時は FFmpeg による WAV 変換分割、または Web Audio API によるモノラル WAV 2分割へフォールバック
+ */
+export async function splitAudioIntoTwoFiles(
+  audioFile,
+  { splitAtSec = null, onProgress = () => {} } = {}
+) {
+  if (!audioFile) {
+    throw new Error('音声ファイルが選択されていません。');
+  }
+
+  onProgress('音声ファイルの長さを確認しています...');
+  let totalDuration = await getAudioDurationFromBlob(audioFile);
+  const { baseName, ext, outMime } = parseAudioNameParts(audioFile.name, audioFile.type);
+
+  // 1. FFmpeg WASM による高速・無劣化 2分割を試行
+  try {
+    const ffmpeg = await getLoadedFfmpeg(onProgress);
+    const logs = [];
+    const logHandler = ({ message }) => {
+      logs.push(message);
+    };
+    ffmpeg.on('log', logHandler);
+
+    const mountDir = '/split_in';
+    const safeInputName = `input${ext}`;
+    let inputPath = '';
+    let mounted = false;
+    let writtenPath = '';
+
+    try {
+      // 大容量音声でもメモリコピーなしで読める WORKERFS マウントを優先試行
+      try {
+        try {
+          await ffmpeg.createDir(mountDir);
+        } catch {
+          // 既にディレクトリが存在する場合は無視
+        }
+        const mountFile = new File([audioFile], safeInputName, {
+          type: audioFile.type || outMime,
+        });
+        const didMount = await ffmpeg.mount('WORKERFS', { files: [mountFile] }, mountDir);
+        if (!didMount) {
+          throw new Error('WORKERFS が利用できないため writeFile へ切り替えます');
+        }
+        mounted = true;
+        inputPath = `${mountDir}/${safeInputName}`;
+      } catch (mountErr) {
+        console.warn('WORKERFS マウントから writeFile へフォールバックします:', mountErr);
+        onProgress('音声データを処理領域へ読み込んでいます...');
+        const bytes = new Uint8Array(await audioFile.arrayBuffer());
+        writtenPath = `/${safeInputName}`;
+        await ffmpeg.writeFile(writtenPath, bytes);
+        inputPath = writtenPath;
+      }
+
+      // メタデータから総時間が取れていない場合は FFmpeg で長さを解析
+      if (!totalDuration || totalDuration <= 0) {
+        onProgress('FFmpeg で音声の長さを解析しています...');
+        logs.length = 0;
+        await ffmpeg.exec(['-i', inputPath]);
+        totalDuration = parseDurationFromFfmpegLogs(logs);
+      }
+
+      if (!totalDuration || totalDuration < 2) {
+        throw new Error('音声ファイルの長さが短すぎるか、再生時間を解析できませんでした（2秒以上が必要です）。');
+      }
+
+      const rawSplitSec =
+        splitAtSec !== null && splitAtSec !== undefined ? Number(splitAtSec) : totalDuration / 2;
+      const clampedSplitSec = Math.max(0.5, Math.min(totalDuration - 0.5, rawSplitSec));
+      const splitSecStr = clampedSplitSec.toFixed(3);
+
+      const tempOut1 = `/out_part1${ext}`;
+      const tempOut2 = `/out_part2${ext}`;
+
+      onProgress(`前半 (00:00:00 〜 ${formatHms(clampedSplitSec)}) を無劣化切り出し中...`);
+      const exit1 = await ffmpeg.exec([
+        '-i',
+        inputPath,
+        '-t',
+        splitSecStr,
+        '-vn',
+        '-c:a',
+        'copy',
+        '-avoid_negative_ts',
+        'make_zero',
+        tempOut1,
+      ]);
+
+      onProgress(
+        `後半 (${formatHms(clampedSplitSec)} 〜 ${formatHms(totalDuration)}) を無劣化切り出し中...`
+      );
+      const exit2 = await ffmpeg.exec([
+        '-ss',
+        splitSecStr,
+        '-i',
+        inputPath,
+        '-vn',
+        '-c:a',
+        'copy',
+        '-avoid_negative_ts',
+        'make_zero',
+        tempOut2,
+      ]);
+
+      let data1 = exit1 === 0 ? await ffmpeg.readFile(tempOut1).catch(() => null) : null;
+      let data2 = exit2 === 0 ? await ffmpeg.readFile(tempOut2).catch(() => null) : null;
+
+      await ffmpeg.deleteFile(tempOut1).catch(() => {});
+      await ffmpeg.deleteFile(tempOut2).catch(() => {});
+
+      if (data1 && data1.byteLength > 0 && data2 && data2.byteLength > 0) {
+        const blob1 = new Blob([data1], { type: outMime });
+        const blob2 = new Blob([data2], { type: outMime });
+        const dur1 = (await getAudioDurationFromBlob(blob1)) || clampedSplitSec;
+        const dur2 = (await getAudioDurationFromBlob(blob2)) || Math.max(0, totalDuration - clampedSplitSec);
+
+        return {
+          part1: {
+            blob: blob1,
+            fileName: `${baseName}_part1${ext}`,
+            durationSec: dur1,
+            sizeBytes: blob1.size,
+          },
+          part2: {
+            blob: blob2,
+            fileName: `${baseName}_part2${ext}`,
+            durationSec: dur2,
+            sizeBytes: blob2.size,
+          },
+          splitSec: clampedSplitSec,
+          totalDuration,
+          method: 'ffmpeg-copy',
+        };
+      }
+
+      // ストリームコピー不可形式だった場合は FFmpeg で WAV 出力にフォールバック
+      onProgress('無劣化コピー非対応形式のため、WAV 形式での2分割へ切り替えています...');
+      const wavOut1 = '/out_part1.wav';
+      const wavOut2 = '/out_part2.wav';
+      const wExit1 = await ffmpeg.exec([
+        '-i',
+        inputPath,
+        '-t',
+        splitSecStr,
+        '-vn',
+        '-acodec',
+        'pcm_s16le',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        wavOut1,
+      ]);
+      const wExit2 = await ffmpeg.exec([
+        '-ss',
+        splitSecStr,
+        '-i',
+        inputPath,
+        '-vn',
+        '-acodec',
+        'pcm_s16le',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        wavOut2,
+      ]);
+
+      data1 = wExit1 === 0 ? await ffmpeg.readFile(wavOut1).catch(() => null) : null;
+      data2 = wExit2 === 0 ? await ffmpeg.readFile(wavOut2).catch(() => null) : null;
+      await ffmpeg.deleteFile(wavOut1).catch(() => {});
+      await ffmpeg.deleteFile(wavOut2).catch(() => {});
+
+      if (data1 && data1.byteLength > 0 && data2 && data2.byteLength > 0) {
+        const blob1 = new Blob([data1], { type: 'audio/wav' });
+        const blob2 = new Blob([data2], { type: 'audio/wav' });
+        return {
+          part1: {
+            blob: blob1,
+            fileName: `${baseName}_part1.wav`,
+            durationSec: clampedSplitSec,
+            sizeBytes: blob1.size,
+          },
+          part2: {
+            blob: blob2,
+            fileName: `${baseName}_part2.wav`,
+            durationSec: Math.max(0, totalDuration - clampedSplitSec),
+            sizeBytes: blob2.size,
+          },
+          splitSec: clampedSplitSec,
+          totalDuration,
+          method: 'ffmpeg-wav',
+        };
+      }
+    } finally {
+      ffmpeg.off('log', logHandler);
+      if (mounted) {
+        await ffmpeg.unmount(mountDir).catch(() => {});
+      }
+      if (writtenPath) {
+        await ffmpeg.deleteFile(writtenPath).catch(() => {});
+      }
+    }
+  } catch (ffmpegErr) {
+    console.warn('FFmpeg による2分割から Web Audio フォールバックへ切り替えます:', ffmpegErr);
+  }
+
+  // 2. フォールバック: Web Audio API による WAV 2分割（200MB未満）
+  if (audioFile.size < 200 * 1024 * 1024) {
+    onProgress('Web Audio API で音声波形を解析し、WAV形式で2分割しています...');
+    const arrayBuffer = await audioFile.arrayBuffer();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const targetRate = totalDuration > 3600 ? 12000 : 16000;
+    const audioCtx = new AudioCtx({ sampleRate: targetRate });
+    const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+    await audioCtx.close().catch(() => {});
+
+    const actualDuration = decodedBuffer.duration || totalDuration;
+    const rawSplitSec =
+      splitAtSec !== null && splitAtSec !== undefined ? Number(splitAtSec) : actualDuration / 2;
+    const clampedSplitSec = Math.max(0.5, Math.min(actualDuration - 0.5, rawSplitSec));
+
+    onProgress('前半を WAV 生成中...');
+    const slice1 = await renderAudioBufferSliceToMonoWav(
+      decodedBuffer,
+      0,
+      clampedSplitSec,
+      targetRate
+    );
+    onProgress('後半を WAV 生成中...');
+    const slice2 = await renderAudioBufferSliceToMonoWav(
+      decodedBuffer,
+      clampedSplitSec,
+      actualDuration,
+      targetRate
+    );
+
+    return {
+      part1: {
+        blob: slice1.wavBlob,
+        fileName: `${baseName}_part1.wav`,
+        durationSec: clampedSplitSec,
+        sizeBytes: slice1.wavBlob.size,
+      },
+      part2: {
+        blob: slice2.wavBlob,
+        fileName: `${baseName}_part2.wav`,
+        durationSec: Math.max(0, actualDuration - clampedSplitSec),
+        sizeBytes: slice2.wavBlob.size,
+      },
+      splitSec: clampedSplitSec,
+      totalDuration: actualDuration,
+      method: 'webaudio-wav',
+    };
+  }
+
+  // 3. 最終フォールバック（MP3等の大容量バイナリ分割）
+  if (ext === '.mp3') {
+    onProgress('大容量 MP3 ファイルをバイナリ分割しています...');
+    const ratio =
+      splitAtSec !== null && splitAtSec !== undefined && totalDuration > 0
+        ? Math.max(0.05, Math.min(0.95, Number(splitAtSec) / totalDuration))
+        : 0.5;
+    const midByte = Math.floor(audioFile.size * ratio);
+    const blob1 = audioFile.slice(0, midByte, outMime);
+    const blob2 = audioFile.slice(midByte, audioFile.size, outMime);
+    const splitSecEst = totalDuration > 0 ? totalDuration * ratio : 0;
+    return {
+      part1: {
+        blob: blob1,
+        fileName: `${baseName}_part1${ext}`,
+        durationSec: splitSecEst,
+        sizeBytes: blob1.size,
+      },
+      part2: {
+        blob: blob2,
+        fileName: `${baseName}_part2${ext}`,
+        durationSec: totalDuration > 0 ? Math.max(0, totalDuration - splitSecEst) : 0,
+        sizeBytes: blob2.size,
+      },
+      splitSec: splitSecEst,
+      totalDuration,
+      method: 'binary-mp3',
+    };
+  }
+
+  throw new Error('音声ファイルの2分割に失敗しました。別の形式またはネットワーク環境をお試しください。');
+}

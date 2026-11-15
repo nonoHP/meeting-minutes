@@ -49,6 +49,7 @@ import {
   splitAudioFileIntoChunks,
   extractVoiceSample12Sec,
   getAudioDurationFromBlob,
+  splitAudioIntoTwoFiles,
 } from './utils/audioProcessor.js';
 
 import {
@@ -85,6 +86,12 @@ export default function App() {
   const [gdriveQuery, setGdriveQuery] = useState('');
   const [gdriveSearchResults, setGdriveSearchResults] = useState([]);
   const [isGdriveLoading, setIsGdriveLoading] = useState(false);
+
+  // 音声2分割ダウンロード機能用ステート
+  const [splitMode, setSplitMode] = useState('half'); // 'half' | 'current'
+  const [isSplittingAudio, setIsSplittingAudio] = useState(false);
+  const [splitProgressMsg, setSplitProgressMsg] = useState('');
+  const [splitResult, setSplitResult] = useState(null);
 
   // パイプライン Step 2：音声登録時のインライン参加者追加・編集用ステート
   const [showInlineAddForm, setShowInlineAddForm] = useState(false);
@@ -335,6 +342,8 @@ export default function App() {
         (msg) => setStatusMessage(msg)
       );
       setAudioFile(file);
+      setSplitResult(null);
+      setSplitProgressMsg('');
       setMeetingTitle(file.name.replace(/\.[^/.]+$/, ''));
       setStatusMessage('');
       showToast(`Googleドライブから "${file.name}" を読み込みました！`);
@@ -736,14 +745,65 @@ export default function App() {
     setTimeout(() => setCopiedKey(''), 2000);
   }
 
-  function handleDownloadFile(content, fileName, mimeType = 'text/plain;charset=utf-8') {
-    const blob = new Blob([content], { type: mimeType });
+  function handleDownloadBlob(blob, fileName) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function handleDownloadFile(content, fileName, mimeType = 'text/plain;charset=utf-8') {
+    const blob = new Blob([content], { type: mimeType });
+    handleDownloadBlob(blob, fileName);
+  }
+
+  async function handleSplitAudioInTwo() {
+    if (!audioFile || isSplittingAudio) return;
+    setErrorMessage('');
+    setIsSplittingAudio(true);
+    setSplitProgressMsg('2分割の準備をしています...');
+
+    try {
+      let splitAtSec = null;
+      if (splitMode === 'current') {
+        const playPos = audioRef.current ? audioRef.current.currentTime : currentPlayTime;
+        if (!playPos || playPos < 1) {
+          throw new Error('現在位置で分割するには、音声を1秒以上進めた再生位置にしてください。');
+        }
+        if (audioDuration > 0 && playPos >= audioDuration - 1) {
+          throw new Error('再生位置が末尾に近すぎます。少し手前の位置を指定してください。');
+        }
+        splitAtSec = playPos;
+      }
+
+      const result = await splitAudioIntoTwoFiles(audioFile, {
+        splitAtSec,
+        onProgress: (msg) => setSplitProgressMsg(msg),
+      });
+
+      setSplitResult(result);
+      setSplitProgressMsg('');
+
+      // ブラウザの複数同時ダウンロードブロック対策で少し間隔を空けて自動ダウンロード開始
+      handleDownloadBlob(result.part1.blob, result.part1.fileName);
+      setTimeout(() => {
+        handleDownloadBlob(result.part2.blob, result.part2.fileName);
+      }, 400);
+
+      showToast(
+        `音声を2分割しました（前半: ${result.part1.fileName} / 後半: ${result.part2.fileName}）`
+      );
+    } catch (err) {
+      setSplitProgressMsg('');
+      setErrorMessage(`音声の2分割に失敗しました: ${err.message}`);
+    } finally {
+      setIsSplittingAudio(false);
+    }
   }
 
   function handleExportSpeakersJson() {
@@ -938,6 +998,8 @@ export default function App() {
                         const f = e.target.files?.[0];
                         if (f) {
                           setAudioFile(f);
+                          setSplitResult(null);
+                          setSplitProgressMsg('');
                           setMeetingTitle(f.name.replace(/\.[^/.]+$/, ''));
                         }
                       }}
@@ -1050,6 +1112,137 @@ export default function App() {
                         <Scissors className="w-3.5 h-3.5" />
                         この時刻から12秒声紋を追加
                       </button>
+                    </div>
+
+                    {/* 音声ファイル2分割＆ダウンロード機能 */}
+                    <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                          <Scissors className="w-3.5 h-3.5 text-emerald-400" />
+                          音声を2分割してダウンロード
+                        </span>
+                        <div className="flex rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={isSplittingAudio}
+                            onClick={() => setSplitMode('half')}
+                            className={`px-2 py-0.5 rounded transition cursor-pointer ${
+                              splitMode === 'half'
+                                ? 'bg-emerald-600 text-white font-medium'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            ちょうど半分 (50%)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSplittingAudio}
+                            onClick={() => setSplitMode('current')}
+                            className={`px-2 py-0.5 rounded transition cursor-pointer ${
+                              splitMode === 'current'
+                                ? 'bg-emerald-600 text-white font-medium'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            再生位置 [{formatHms(currentPlayTime)}]
+                          </button>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isSplittingAudio || isProcessing}
+                        onClick={handleSplitAudioInTwo}
+                        className="w-full py-2 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 disabled:opacity-50 text-xs font-semibold text-emerald-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                      >
+                        {isSplittingAudio ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            2分割処理を実行中...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5" />
+                            前半・後半の2ファイルに分割してダウンロード
+                          </>
+                        )}
+                      </button>
+
+                      {splitProgressMsg && (
+                        <div className="text-[11px] text-emerald-300/90 flex items-center gap-1.5 px-1">
+                          <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                          <span className="truncate">{splitProgressMsg}</span>
+                        </div>
+                      )}
+
+                      {splitResult && (
+                        <div className="p-2.5 rounded-xl bg-slate-900/90 border border-emerald-500/30 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] text-emerald-300">
+                            <span className="font-semibold flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              2分割完了（分割点: {formatHms(splitResult.splitSec)}）
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                              {splitResult.method === 'ffmpeg-copy'
+                                ? '無劣化分割'
+                                : splitResult.method === 'binary-mp3'
+                                  ? 'MP3高速分割'
+                                  : 'WAV変換分割'}
+                            </span>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {[
+                              { label: '前半', item: splitResult.part1, stemSuffix: '_前半' },
+                              { label: '後半', item: splitResult.part2, stemSuffix: '_後半' },
+                            ].map(({ label, item, stemSuffix }) => (
+                              <div
+                                key={item.fileName}
+                                className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-950 border border-slate-800 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium text-slate-200 truncate">
+                                    <span className="text-emerald-400 mr-1.5">[{label}]</span>
+                                    {item.fileName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {item.durationSec > 0 ? `${formatHms(item.durationSec)} · ` : ''}
+                                    {(item.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDownloadBlob(item.blob, item.fileName)}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    保存
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="この分割ファイルを現在の音声ソースにセットして議事録作成に使う"
+                                    onClick={() => {
+                                      const f = new File([item.blob], item.fileName, {
+                                        type: item.blob.type || 'audio/mpeg',
+                                      });
+                                      setAudioFile(f);
+                                      setMeetingTitle(
+                                        item.fileName.replace(/\.[^/.]+$/, '') ||
+                                          `${meetingTitle}${stemSuffix}`
+                                      );
+                                      showToast(`${label}ファイル「${item.fileName}」を解析用にセットしました`);
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                                  >
+                                    セット
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
