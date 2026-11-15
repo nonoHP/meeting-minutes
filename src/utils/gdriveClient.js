@@ -3,20 +3,109 @@
  * ブラウザから直接 Google Drive API v3 を操作するクライアントモジュール
  *
  * 主な機能:
- * 1. Google Identity Services (GIS) によるワンクリック OAuth トークン取得
- * 2. ドライブURL / ファイルID / ファイル名（部分一致＋フォルダID絞り込み）からの自動判定＆音声ダウンロード
- * 3. 完成した議事録 (.md) の Googleドライブへの自動保存（既存同名ファイルの上書き更新対応）
+ * 1. token.json (refresh_token + client_secret) によるポップアップ不要のバックグラウンド自動トークン更新（サイレントリフレッシュ）
+ * 2. Webアプリケーション用クライアントID設定時の Google Identity Services (GIS) ポップアップ認証フォールバック
+ * 3. ドライブURL / ファイルID / ファイル名（部分一致＋フォルダID絞り込み）からの自動判定＆音声ダウンロード
+ * 4. 完成した議事録 (.md) の Googleドライブへの自動保存（既存同名ファイルの上書き更新対応）
  */
 
 const GDRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 
 /**
- * Google Identity Services (GIS) を用いてポップアップで Google Drive アクセストークンを取得する
+ * リフレッシュトークンを使ってポップアップなしで新しいアクセストークンを取得する
  */
-export function authenticateGoogleDrive(clientId) {
+export async function refreshDriveAccessToken({
+  clientId,
+  clientSecret,
+  refreshToken,
+}) {
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new Error('リフレッシュトークンまたはクライアントシークレットが未設定です。');
+  }
+
+  const body = new URLSearchParams({
+    client_id: clientId.trim(),
+    client_secret: clientSecret.trim(),
+    refresh_token: refreshToken.trim(),
+    grant_type: 'refresh_token',
+  });
+
+  const resp = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`トークン自動更新エラー (${resp.status}): ${errText}`);
+  }
+
+  const data = await resp.json();
+  const expiresInSec = Number(data.expires_in) || 3500;
+  return {
+    accessToken: data.access_token,
+    expiryTimestamp: Date.now() + (expiresInSec - 60) * 1000,
+  };
+}
+
+/**
+ * 設定情報から有効な Google Drive アクセストークンを取得する。
+ * 1. 有効期限内のキャッシュトークンがあればそれを使用
+ * 2. refresh_token が設定されていればバックグラウンドで自動更新（ポップアップなし）
+ * 3. それ以外は GIS ポップアップ認証を試行
+ */
+export async function ensureValidDriveAccessToken(
+  settings,
+  onTokenUpdated = () => {},
+  forceRefresh = false
+) {
+  // 1. 有効期限内のアクセストークンがあり、強制更新でなければそのまま返す
+  if (
+    !forceRefresh &&
+    settings.gdriveAccessToken &&
+    settings.gdriveTokenExpiry &&
+    Date.now() < settings.gdriveTokenExpiry
+  ) {
+    return settings.gdriveAccessToken;
+  }
+
+  // 2. リフレッシュトークンがあればサイレント更新（デスクトップアプリ用OAuthでもCORSで完全動作）
+  if (
+    settings.gdriveRefreshToken &&
+    settings.gdriveClientId &&
+    settings.gdriveClientSecret
+  ) {
+    const { accessToken, expiryTimestamp } = await refreshDriveAccessToken({
+      clientId: settings.gdriveClientId,
+      clientSecret: settings.gdriveClientSecret,
+      refreshToken: settings.gdriveRefreshToken,
+    });
+    onTokenUpdated({
+      gdriveAccessToken: accessToken,
+      gdriveTokenExpiry: expiryTimestamp,
+    });
+    return accessToken;
+  }
+
+  // 3. 既に手動のアクセストークンが入っている場合
+  if (!forceRefresh && settings.gdriveAccessToken) {
+    return settings.gdriveAccessToken;
+  }
+
+  throw new Error(
+    'NEED_QUICK_SETUP: Googleドライブの認証情報（token.json またはワンクリック初期設定コード）が未登録です。「ルール・用語辞書 & 設定」タブの「ワンクリック初期設定」欄にコードを貼り付けるか、token.json を読み込んでください。'
+  );
+}
+
+/**
+ * Google Identity Services (GIS) を用いてポップアップで Google Drive アクセストークンを取得する（Web用クライアントID向け）
+ */
+export function authenticateGoogleDrivePopup(clientId) {
   return new Promise((resolve, reject) => {
     if (!clientId || !clientId.trim()) {
-      reject(new Error('Google OAuth クライアントID が設定されていません。設定タブで確認してください。'));
+      reject(new Error('Google OAuth クライアントID が設定されていません。'));
       return;
     }
     if (!window.google || !window.google.accounts || !window.google.accounts.oauth2) {
@@ -36,7 +125,10 @@ export function authenticateGoogleDrive(clientId) {
           reject(new Error(`Google認証エラー: ${response.error_description || response.error}`));
           return;
         }
-        resolve(response.access_token);
+        resolve({
+          accessToken: response.access_token,
+          expiryTimestamp: Date.now() + 3400 * 1000,
+        });
       },
     });
 
@@ -121,10 +213,12 @@ export async function searchDriveFilesByName(queryStr, accessToken, folderId = '
     .replace(/'/g, "\\'");
 
   const qParts = [
-    `name contains '${escaped}'`,
     'trashed = false',
     "mimeType != 'application/vnd.google-apps.folder'",
   ];
+  if (escaped) {
+    qParts.unshift(`name contains '${escaped}'`);
+  }
   const cleanFolder = String(folderId || '').trim();
   if (cleanFolder) {
     qParts.push(`'${cleanFolder}' in parents`);
@@ -132,7 +226,7 @@ export async function searchDriveFilesByName(queryStr, accessToken, folderId = '
 
   const params = new URLSearchParams({
     q: qParts.join(' and '),
-    pageSize: '10',
+    pageSize: '15',
     fields: 'files(id,name,size,mimeType,modifiedTime)',
     orderBy: 'modifiedTime desc',
     supportsAllDrives: 'true',
@@ -155,7 +249,7 @@ export async function searchDriveFilesByName(queryStr, accessToken, folderId = '
   if (files.length === 0 && cleanFolder) {
     const fallbackParams = new URLSearchParams({
       q: qParts.slice(0, -1).join(' and '),
-      pageSize: '10',
+      pageSize: '15',
       fields: 'files(id,name,size,mimeType,modifiedTime)',
       orderBy: 'modifiedTime desc',
       supportsAllDrives: 'true',
@@ -183,7 +277,7 @@ export async function resolveAndDownloadDriveAudio(
   onProgress = () => {}
 ) {
   if (!accessToken) {
-    throw new Error('Googleドライブ連携には認証が必要です。「Googleドライブ接続」ボタンをクリックしてください。');
+    throw new Error('Googleドライブ連携には認証が必要です。');
   }
   const source = String(inputSource || '').trim();
   if (!source) {
@@ -226,7 +320,7 @@ export async function uploadMinutesToGoogleDrive(
   outputFolderId = ''
 ) {
   if (!accessToken) {
-    throw new Error('Googleドライブへ保存するには認証が必要です。「Googleドライブ接続」を実行してください。');
+    throw new Error('Googleドライブへ保存するには認証が必要です。');
   }
 
   const cleanName = fileName.endsWith('.md') ? fileName : `${fileName}.md`;

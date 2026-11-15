@@ -1,7 +1,7 @@
 /**
  * src/utils/storage.js
  * ブラウザ完結型のデータ永続化モジュール
- * - localStorage: APIキー、使用モデル（デフォルト: gemini-4-hydrogen）、Googleドライブ設定、用語補正辞書
+ * - localStorage: APIキー、使用モデル（デフォルト: gemini-4-hydrogen）、GoogleドライブOAuthリフレッシュトークン設定、用語補正辞書
  * - IndexedDB:
  *    1. speakers: 登録済み話者プロフィール＋12秒声紋音声データ（Base64 / MIME）
  *    2. resume_chunks: 6時間音声のチャンク単位レジューム（途中再開）用テキストキャッシュ
@@ -105,7 +105,10 @@ export function loadSettings() {
     chunkDurationSec: 1200, // 20分
     silenceThresholdKb: 50, // 50KB未満スキップ
     gdriveClientId: '753442717057-vnevrfkmibug04db4di28a1i06i29cen.apps.googleusercontent.com',
+    gdriveClientSecret: '',
+    gdriveRefreshToken: '',
     gdriveAccessToken: '',
+    gdriveTokenExpiry: 0,
     gdriveInputFolderId: '',
     gdriveOutputFolderId: '',
     autoUploadToDrive: false,
@@ -136,6 +139,48 @@ export function saveSettings(newSettings) {
   } catch (e) {
     console.error('設定の保存に失敗しました:', e);
   }
+}
+
+/**
+ * ワンクリック初期設定コード（Base64またはtoken.json文字列）を解析して設定オブジェクトへ反映する
+ */
+export function parseQuickSetupBundle(inputStr, currentSettings) {
+  const trimmed = String(inputStr || '').trim();
+  if (!trimmed) {
+    throw new Error('設定コードまたは token.json の内容が空です。');
+  }
+
+  let data = null;
+  try {
+    // まずそのままJSONとしてパースを試みる
+    data = JSON.parse(trimmed);
+  } catch {
+    try {
+      // Base64文字列としてデコードを試みる
+      const decoded = atob(trimmed);
+      data = JSON.parse(decoded);
+    } catch {
+      throw new Error('有効な設定コードまたは token.json 形式ではありません。');
+    }
+  }
+
+  const next = { ...currentSettings };
+  if (data.apiKey || data.GEMINI_API_KEY) {
+    next.apiKey = (data.apiKey || data.GEMINI_API_KEY).trim();
+  }
+  if (data.client_id || data.gdriveClientId) {
+    next.gdriveClientId = (data.client_id || data.gdriveClientId).trim();
+  }
+  if (data.client_secret || data.gdriveClientSecret) {
+    next.gdriveClientSecret = (data.client_secret || data.gdriveClientSecret).trim();
+  }
+  if (data.refresh_token || data.gdriveRefreshToken) {
+    next.gdriveRefreshToken = (data.refresh_token || data.gdriveRefreshToken).trim();
+  }
+  if (data.token || data.access_token || data.gdriveAccessToken) {
+    next.gdriveAccessToken = (data.token || data.access_token || data.gdriveAccessToken).trim();
+  }
+  return next;
 }
 
 /**
