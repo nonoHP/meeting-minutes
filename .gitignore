@@ -1,0 +1,27 @@
+# 環境変数・認証情報
+.env
+token.json
+credentials.json
+
+# Python 仮想環境・キャッシュ
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node.js / Vite ビルド成果物
+node_modules/
+dist/
+.vite/
+
+# 音声入力ディレクトリ（.gitkeep 以外を除外）
+audio_inbox/*
+!audio_inbox/.gitkeep
+
+# 議事録出力内の一時チャンクディレクトリ
+minutes_output/chunks_*
+
+# OS・エディタ固有ファイル
+.DS_Store
+Thumbs.db
