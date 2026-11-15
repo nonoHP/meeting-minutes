@@ -174,19 +174,17 @@ export async function splitAudioFileIntoChunks(
   // Web Audio API でデコードを試みる（上限目安: 200MB未満）
   if (audioBlob.size < 200 * 1024 * 1024) {
     try {
-      onProgress('Web Audio API で音声波形をデコード＆16kHzモノラル化しています...');
+      onProgress('Web Audio API で音声波形をデコード＆軽量モノラル化しています...');
       const arrayBuffer = await audioBlob.arrayBuffer();
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const audioCtx = new AudioCtx({ sampleRate: 16000 });
+      const targetRate = chunkDurationSec >= 1200 || metadataDuration > 3600 ? 12000 : 16000;
+      const audioCtx = new AudioCtx({ sampleRate: targetRate });
       const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
       await audioCtx.close().catch(() => {});
 
       const totalDuration = decodedBuffer.duration;
       const totalChunks = Math.max(1, Math.ceil(totalDuration / chunkDurationSec));
       const chunks = [];
-
-      // 20分チャンク時にファイルサイズを軽量（約19MB〜38MB以下）に抑えるため 12kHz または 16kHz を選択
-      const targetRate = chunkDurationSec >= 1200 ? 12000 : 16000;
 
       for (let idx = 0; idx < totalChunks; idx++) {
         const startSec = idx * chunkDurationSec;

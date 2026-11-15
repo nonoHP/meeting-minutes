@@ -202,15 +202,41 @@ export async function getAllSpeakers() {
 
 export async function saveSpeakerProfile(speakerObj) {
   const db = await openDatabase();
+  const cleanName = speakerObj.name.trim();
+
+  // 既存レコードがある場合は、今回渡されなかった項目（既存の声紋音声データ等）を保持する
+  const existing = await new Promise((resolve) => {
+    const tx = db.transaction('speakers', 'readonly');
+    const req = tx.objectStore('speakers').get(cleanName);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => resolve(null);
+  });
+
+  const hasAudio = Boolean(speakerObj.audioBase64);
   const record = {
-    name: speakerObj.name.trim(),
-    role: (speakerObj.role || '').trim(),
-    notes: (speakerObj.notes || '').trim(),
-    audioBase64: speakerObj.audioBase64 || '',
-    mimeType: speakerObj.mimeType || 'audio/wav',
-    source_audio: speakerObj.source_audio || '',
-    source_timestamp: speakerObj.source_timestamp || '00:00:00',
-    sample_file: `speakers/samples/${speakerObj.name.trim()}.mp3`,
+    name: cleanName,
+    role:
+      speakerObj.role !== undefined
+        ? String(speakerObj.role).trim()
+        : existing?.role || '',
+    notes:
+      speakerObj.notes !== undefined
+        ? String(speakerObj.notes).trim()
+        : existing?.notes || '',
+    audioBase64: hasAudio ? speakerObj.audioBase64 : existing?.audioBase64 || '',
+    mimeType: hasAudio
+      ? speakerObj.mimeType || 'audio/wav'
+      : existing?.mimeType || '',
+    source_audio: hasAudio
+      ? speakerObj.source_audio || ''
+      : existing?.source_audio || '',
+    source_timestamp: hasAudio
+      ? speakerObj.source_timestamp || '00:00:00'
+      : existing?.source_timestamp || '',
+    sample_file:
+      hasAudio || existing?.audioBase64
+        ? `speakers/samples/${cleanName}.mp3`
+        : '',
     updated_at: new Date().toISOString(),
   };
 
@@ -268,7 +294,7 @@ export function generateSpeakerMemoryMarkdown(speakers) {
       const name = (s.name || '').replace(/\|/g, '｜');
       const role = (s.role || '-').replace(/\|/g, '｜');
       const notes = (s.notes || '-').replace(/\|/g, '｜');
-      const sample = `speakers/samples/${name}.mp3`;
+      const sample = s.audioBase64 ? `speakers/samples/${name}.mp3` : '（声紋未登録・補足情報から推測）';
       const updated = (s.updated_at || '-').replace(/\|/g, '｜');
       lines.push(`| **${name}** | ${role} | ${notes} | \`${sample}\` | ${updated} |`);
     }

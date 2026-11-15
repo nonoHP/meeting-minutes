@@ -248,8 +248,10 @@ export async function transcribeAudioChunk({
   try {
     const parts = [];
 
-    // 1. 選択された参加メンバーの声紋サンプル（12秒）を添付
+    // 1. 選択された参加メンバーの声紋サンプル（12秒）および事前登録プロフィールを分離して整理
     const validSpeakers = selectedSpeakers.filter((s) => s.audioBase64);
+    const profileOnlySpeakers = selectedSpeakers.filter((s) => !s.audioBase64);
+
     if (validSpeakers.length > 0) {
       parts.push({
         text:
@@ -259,9 +261,9 @@ export async function transcribeAudioChunk({
 
       validSpeakers.forEach((sp, i) => {
         parts.push({
-          text: `▼ 登録済み話者 ${i + 1}: 氏名=「${sp.name}」 / 役職・所属=「${
+          text: `▼ 声紋登録済み話者 ${i + 1}: 氏名=「${sp.name}」 / 役職・所属=「${
             sp.role || '未設定'
-          }」 / 特徴メモ=「${sp.notes || '特記事項なし'}」の声紋サンプル音声:`,
+          }」 / 補足説明・特徴=「${sp.notes || '特記事項なし'}」の声紋サンプル音声:`,
         });
         parts.push({
           inlineData: {
@@ -269,6 +271,22 @@ export async function transcribeAudioChunk({
             data: sp.audioBase64,
           },
         });
+      });
+    }
+
+    if (profileOnlySpeakers.length > 0) {
+      const profileLines = profileOnlySpeakers.map(
+        (sp, i) =>
+          `${i + 1}. 氏名=「${sp.name}」 / 役職・所属=「${sp.role || '未設定'}」 / 補足説明・推測ヒント=「${
+            sp.notes || '特記事項なし'
+          }」`
+      );
+      parts.push({
+        text:
+          '【声紋未登録の事前参加者リスト（補足説明から話者を推測・特定すること）】\n' +
+          '以下のメンバーは今回の会議に参加していますが、声紋サンプルはまだありません。\n' +
+          '音声内の呼びかけ（「〇〇さん」等）、会話の文脈、担当領域、役職、声質・話し方の補足説明を手がかりに、該当する人物の発言には可能な限りその登録氏名（確信が持てない場合は `未知の話者A` 等）を割り当ててください：\n' +
+          profileLines.join('\n'),
       });
     }
 
@@ -312,7 +330,12 @@ export async function transcribeAudioChunk({
     const speakerNamesStr =
       validSpeakers.length > 0
         ? validSpeakers.map((s) => `「${s.name}」`).join('、')
-        : '（登録済み声紋サンプルなし）';
+        : '（声紋サンプルなし）';
+
+    const profileOnlyNamesStr =
+      profileOnlySpeakers.length > 0
+        ? profileOnlySpeakers.map((s) => `「${s.name}」(${s.role || '役職なし'})`).join('、')
+        : '';
 
     const dictLines =
       Array.isArray(terminologyDict) && terminologyDict.length > 0
@@ -324,7 +347,7 @@ export async function transcribeAudioChunk({
 
     const contextSection = previousContextTail
       ? `\n【直前チャンク末尾の文脈・登場済み話者情報（話者IDの一貫性維持用）】\n` +
-        `以下は直前チャンクの末尾数行です。既に登場している『未知の話者A』『未知の話者B』等の声質や役割を引き継ぎ、同一人物には必ず同じ仮IDを割り当ててください:\n---\n${previousContextTail}\n---\n`
+        `以下は直前チャンクの末尾数行です。既に登場している氏名や『未知の話者A』『未知の話者B』等の声質・役割を引き継ぎ、同一人物には必ず同じ話者名を割り当ててください:\n---\n${previousContextTail}\n---\n`
       : '';
 
     parts.push({
@@ -335,13 +358,17 @@ export async function transcribeAudioChunk({
    各発言は以下の形式で1行ずつ出力してください（タイムスタンプはこのチャンク音声内の経過時間 [00:00:00] から始まる [HH:MM:SS] または [MM:SS] で記載）:
    [00:01:15] 話者名: 発言内容
 
-2. 話者認識・声紋照合:
-   - 冒頭に添付した声紋サンプル（${speakerNamesStr}）と声質・話し方・文脈を照合し、一致する人物は必ずその登録氏名で出力してください。
-   - 声紋サンプルに一致しない未登録の話者は、未知の話者A、未知の話者B、未知の話者C... のように一貫した仮IDで明確に区別してください。
+2. 話者認識・声紋照合・補足説明による話者推測:
+   - 冒頭に添付した声紋サンプル（${speakerNamesStr}）と声質・話し方・文脈を照合し、一致する人物は必ずその登録氏名で出力してください。${
+     profileOnlyNamesStr
+       ? `\n   - 事前登録された参加者候補（${profileOnlyNamesStr}）については、提供された「役職・所属」や「補足説明・特徴」および会話内の呼びかけ・文脈から誰が話しているかを積極的に推測し、特定できた場合はその氏名で出力してください。`
+       : ''
+   }
+   - 上記のいずれにも該当・特定できない未登録の話者は、未知の話者A、未知の話者B、未知の話者C... のように一貫した仮IDで明確に区別してください。
 ${contextSection}${dictLines}
 3. 省略・要約・推測の完全禁止:
    - 「（以下省略）」などの省略は一切禁止します。音声の最後まで全文を文字起こししてください。
-   - 音声に含まれない事実や数値を推測で補完しないでください。
+   - 音声に含まれない事実や数値（金額・日付・決定事項等）を推測で補完しないでください。
    - 完全に無音または雑音のみの場合は [00:00:00] （無音・休憩区間） とだけ出力してください。`,
     });
 
@@ -374,6 +401,7 @@ export async function generateHierarchicalMinutesFromTranscript({
   rawTranscript,
   audioFileName,
   speakers = [],
+  selectedSpeakers = null,
   terminologyDict = [],
   minutesTemplate = '',
   onStatus = () => {},
@@ -384,6 +412,20 @@ export async function generateHierarchicalMinutesFromTranscript({
       : '';
 
   const speakerMemoryMd = generateSpeakerMemoryMarkdown(speakers);
+  const activeParticipants = Array.isArray(selectedSpeakers) && selectedSpeakers.length > 0
+    ? selectedSpeakers
+    : speakers;
+  const participantsPromptBlock = activeParticipants.length > 0
+    ? '\n【今回の会議の登録済み参加者リスト（氏名・役職・補足説明）】\n' +
+      activeParticipants
+        .map(
+          (s) =>
+            `- ${s.name}${s.role ? `（${s.role}）` : ''}: ${s.notes || '補足なし'} [${
+              s.audioBase64 ? '声紋登録済' : '声紋未登録・補足情報から推測対象'
+            }]`
+        )
+        .join('\n')
+    : '';
 
   const systemInstruction = `あなたは優秀なエグゼクティブ議事録作成AIです。
 以下の『文体ルール・推測禁止ガードレール・用語補正辞書』および『登録済み話者メモリ』を厳守し、文字起こしに存在する事実・数値・固有名詞・決定事項・ToDo・発言者の意図を一切漏らさず構造化してください。
@@ -393,6 +435,7 @@ export async function generateHierarchicalMinutesFromTranscript({
 2. フィラー（「あー」「えーっと」等）はすべて除去する。
 3. 文字起こしに存在しない金額、日付、パーセンテージ、決定事項、担当者、期限を推測で捏造してはならない。未定の場合は「未定（要確認）」と明記する。
 4. 重要な発言、決定事項、ToDoには必ず通しタイムスタンプ [HH:MM:SS] と発言者名を付記する。
+5. 文字起こし内に「未知の話者A」等が残っている場合は、上記「登録済み参加者リスト」の役職や補足説明・会話文脈と照合し、該当する可能性が高い人物を推定して表記（またはセクション6に候補提示）してください。
 
 【用語補正辞書】
 | 誤変換例 | 正しい表記 | 備考 |
@@ -400,7 +443,8 @@ export async function generateHierarchicalMinutesFromTranscript({
 ${dictText}
 
 【登録済み話者メモリ】
-${speakerMemoryMd}`;
+${speakerMemoryMd}
+${participantsPromptBlock}`;
 
   let interimSummary = '';
   let sourceForFinal = rawTranscript;

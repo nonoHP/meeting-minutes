@@ -21,6 +21,9 @@ import {
   Volume2,
   Scissors,
   ExternalLink,
+  Plus,
+  Edit3,
+  ListPlus,
 } from 'lucide-react';
 
 import {
@@ -83,6 +86,15 @@ export default function App() {
   const [gdriveSearchResults, setGdriveSearchResults] = useState([]);
   const [isGdriveLoading, setIsGdriveLoading] = useState(false);
 
+  // パイプライン Step 2：音声登録時のインライン参加者追加・編集用ステート
+  const [showInlineAddForm, setShowInlineAddForm] = useState(false);
+  const [inlineBulkMode, setInlineBulkMode] = useState(false);
+  const [inlineName, setInlineName] = useState('');
+  const [inlineRole, setInlineRole] = useState('');
+  const [inlineNotes, setInlineNotes] = useState('');
+  const [inlineBulkText, setInlineBulkText] = useState('');
+  const [editingSpeakerName, setEditingSpeakerName] = useState(null);
+
   // パイプライン実行・チャンク状態
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -101,7 +113,8 @@ export default function App() {
   const [copiedKey, setCopiedKey] = useState('');
   const [driveUploadedInfo, setDriveUploadedInfo] = useState(null);
 
-  // 話者登録（モードB）フォーム状態
+  // 話者登録・声紋管理タブ（事前登録＆12秒声紋登録の両対応）
+  const [regAttachVoice, setRegAttachVoice] = useState(false);
   const [regStartTime, setRegStartTime] = useState('00:00:00');
   const [regName, setRegName] = useState('');
   const [regRole, setRegRole] = useState('');
@@ -117,25 +130,26 @@ export default function App() {
   // 初期ロード
   // ============================================================================
   useEffect(() => {
-    refreshSpeakersAndHistory();
+    refreshSpeakersAndHistory(true);
   }, []);
 
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
 
-  // Googleドライブモードに切り替えた際、まだ一覧が空なら自動的に最新ファイル一覧を取得
   useEffect(() => {
     if (inputMode === 'gdrive' && gdriveSearchResults.length === 0 && !isGdriveLoading) {
       handleSearchDriveFiles();
     }
   }, [inputMode]);
 
-  async function refreshSpeakersAndHistory() {
+  async function refreshSpeakersAndHistory(selectAll = false) {
     try {
       const [spList, histList] = await Promise.all([getAllSpeakers(), getAllHistoryItems()]);
       setSpeakers(spList);
-      setSelectedMemberNames(spList.map((s) => s.name));
+      if (selectAll) {
+        setSelectedMemberNames(spList.map((s) => s.name));
+      }
       setHistoryItems(histList);
     } catch (e) {
       console.error('データ初期化エラー:', e);
@@ -189,7 +203,97 @@ export default function App() {
   function captureCurrentTimeForSpeakerReg() {
     const sec = audioRef.current ? audioRef.current.currentTime : currentPlayTime;
     setRegStartTime(formatHms(sec));
+    setRegAttachVoice(true);
     showToast(`現在の再生時刻 [${formatHms(sec)}] を開始時刻にセットしました`);
+  }
+
+  // ============================================================================
+  // 参加者登録（音声なし事前登録 / 一括登録 / 編集 / 12秒声紋追加紐付け）
+  // ============================================================================
+  async function handleInlineAddSingleParticipant(e) {
+    e.preventDefault();
+    setErrorMessage('');
+    const cleanName = inlineName.trim();
+    if (!cleanName) {
+      setErrorMessage('参加者の氏名を入力してください。');
+      return;
+    }
+
+    try {
+      await saveSpeakerProfile({
+        name: cleanName,
+        role: inlineRole.trim(),
+        notes: inlineNotes.trim(),
+      });
+      await refreshSpeakersAndHistory(false);
+      // 今回の会議の参加者として自動チェック
+      setSelectedMemberNames((prev) =>
+        prev.includes(cleanName) ? prev : [...prev, cleanName]
+      );
+      showToast(
+        editingSpeakerName
+          ? `参加者「${cleanName}」の補足情報を更新しました`
+          : `参加者「${cleanName}」を登録し、今回の参加者として選択しました`
+      );
+      setInlineName('');
+      setInlineRole('');
+      setInlineNotes('');
+      setEditingSpeakerName(null);
+      setShowInlineAddForm(false);
+    } catch (err) {
+      setErrorMessage(err.message);
+    }
+  }
+
+  async function handleInlineBulkAddParticipants(e) {
+    e.preventDefault();
+    setErrorMessage('');
+    const lines = inlineBulkText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (lines.length === 0) {
+      setErrorMessage('登録する参加者行を入力してください。');
+      return;
+    }
+
+    try {
+      const addedNames = [];
+      for (const line of lines) {
+        // 区切り文字: スラッシュ(/) / タブ / 読点(、) / カンマ(,) に対応
+        const cols = line.split(/\s*[/／\t,、]\s*/);
+        const name = (cols[0] || '').trim();
+        if (!name) continue;
+        const role = (cols[1] || '').trim();
+        const notes = cols.slice(2).join('、').trim();
+
+        await saveSpeakerProfile({ name, role, notes });
+        addedNames.push(name);
+      }
+
+      await refreshSpeakersAndHistory(false);
+      setSelectedMemberNames((prev) => {
+        const set = new Set(prev);
+        addedNames.forEach((n) => set.add(n));
+        return Array.from(set);
+      });
+      showToast(`${addedNames.length}名の参加者を登録し、今回の会議メンバーに追加しました！`);
+      setInlineBulkText('');
+      setInlineBulkMode(false);
+      setShowInlineAddForm(false);
+    } catch (err) {
+      setErrorMessage(err.message);
+    }
+  }
+
+  function startInlineEditParticipant(sp) {
+    setInlineBulkMode(false);
+    setShowInlineAddForm(true);
+    setEditingSpeakerName(sp.name);
+    setInlineName(sp.name);
+    setInlineRole(sp.role || '');
+    setInlineNotes(sp.notes || '');
   }
 
   // ============================================================================
@@ -272,7 +376,7 @@ export default function App() {
   }
 
   // ============================================================================
-  // メインパイプライン：20分分割 -> 声紋照合文字起こし -> 階層型要約 -> 自動保存
+  // メインパイプライン：20分分割 -> 声紋＆補足情報照合文字起こし -> 階層型要約
   // ============================================================================
   async function handleRunFullPipeline() {
     setErrorMessage('');
@@ -309,7 +413,7 @@ export default function App() {
         }))
       );
 
-      // 2. 選択された参加メンバーの声紋サンプルを抽出
+      // 2. 選択された参加メンバー（声紋あり＋事前登録の補足情報あり両方）を抽出
       const activeSpeakers = speakers.filter((s) => selectedMemberNames.includes(s.name));
 
       // 3. 各チャンクの文字起こしループ（レジューム＆無音スキップ付き）
@@ -375,8 +479,10 @@ export default function App() {
           `# 全文文字起こしログ: ${audioFile.name}`,
           `# 生成日時: ${new Date().toLocaleString('ja-JP')}`,
           `# 使用モデル: ${settings.transcribeModel}`,
-          `# 照合話者 (${activeSpeakers.length}名): ${
-            activeSpeakers.map((s) => s.name).join(', ') || 'なし（未登録）'
+          `# 参加予定・照合話者 (${activeSpeakers.length}名): ${
+            activeSpeakers
+              .map((s) => `${s.name}${s.role ? `(${s.role})` : ''}`)
+              .join(', ') || 'なし'
           }`,
           '',
           ...allPartsTexts,
@@ -395,8 +501,10 @@ export default function App() {
         `# 全文文字起こしログ: ${audioFile.name}`,
         `# 生成日時: ${new Date().toLocaleString('ja-JP')}`,
         `# 使用モデル: ${settings.transcribeModel}`,
-        `# 照合話者 (${activeSpeakers.length}名): ${
-          activeSpeakers.map((s) => s.name).join(', ') || 'なし（未登録）'
+        `# 参加予定・照合話者 (${activeSpeakers.length}名): ${
+          activeSpeakers
+            .map((s) => `${s.name}${s.role ? `(${s.role})` : ''}`)
+            .join(', ') || 'なし'
         }`,
         '',
         ...allPartsTexts,
@@ -414,6 +522,7 @@ export default function App() {
           rawTranscript: finalRawText,
           audioFileName: audioFile.name,
           speakers,
+          selectedSpeakers: activeSpeakers,
           terminologyDict: settings.terminologyDict,
           minutesTemplate: settings.minutesTemplate,
           onStatus: (msg) => setStatusMessage(msg),
@@ -435,7 +544,7 @@ export default function App() {
         modelUsed: settings.transcribeModel,
       });
       setCurrentHistoryId(savedRecord.id);
-      await refreshSpeakersAndHistory();
+      await refreshSpeakersAndHistory(false);
 
       setStatusMessage('');
       showToast('全文文字起こしと議事録の生成が完了しました！');
@@ -455,6 +564,7 @@ export default function App() {
     setErrorMessage('');
     setIsProcessing(true);
     try {
+      const activeSpeakers = speakers.filter((s) => selectedMemberNames.includes(s.name));
       const { interimSummary: genInterim, finalMinutes: genFinal } =
         await generateHierarchicalMinutesFromTranscript({
           apiKey: settings.apiKey.trim(),
@@ -462,6 +572,7 @@ export default function App() {
           rawTranscript,
           audioFileName: audioFile?.name || `${meetingTitle || '会議'}.mp3`,
           speakers,
+          selectedSpeakers: activeSpeakers,
           terminologyDict: settings.terminologyDict,
           minutesTemplate: settings.minutesTemplate,
           onStatus: (msg) => setStatusMessage(msg),
@@ -482,7 +593,7 @@ export default function App() {
         modelUsed: settings.summaryModel,
       });
       setCurrentHistoryId(saved.id);
-      await refreshSpeakersAndHistory();
+      await refreshSpeakersAndHistory(false);
       setStatusMessage('');
       showToast('議事録の再生成が完了しました！');
     } catch (err) {
@@ -493,7 +604,7 @@ export default function App() {
   }
 
   // ============================================================================
-  // モードB：声紋切り出し（12秒）＆話者記憶登録＆未知の話者一括置換
+  // モードB：話者登録（事前登録＆12秒声紋切り出し＆未知の話者一括置換）
   // ============================================================================
   async function handlePreviewVoiceSample() {
     setErrorMessage('');
@@ -512,30 +623,36 @@ export default function App() {
   }
 
   async function executeSpeakerRegistration({
+    attachVoice = true,
     startTimeStr,
     nameStr,
     roleStr,
     notesStr,
     replaceUnknownId,
   }) {
-    if (!audioFile) {
-      throw new Error('声紋を切り出すための元音声ファイルが読み込まれていません。');
-    }
     if (!nameStr || !nameStr.trim()) {
       throw new Error('登録する話者の氏名を入力してください。');
     }
-
-    const sample = await extractVoiceSample12Sec(audioFile, startTimeStr, 12);
     const cleanName = nameStr.trim();
+
+    let sample = null;
+    if (attachVoice) {
+      if (!audioFile) {
+        throw new Error(
+          '声紋を切り出すための元音声ファイルが読み込まれていません。声紋なしで事前登録する場合は「声紋（12秒）を切り出して紐付ける」のチェックを外してください。'
+        );
+      }
+      sample = await extractVoiceSample12Sec(audioFile, startTimeStr, 12);
+    }
 
     await saveSpeakerProfile({
       name: cleanName,
       role: roleStr || '',
       notes: notesStr || '',
-      audioBase64: sample.audioBase64,
-      mimeType: sample.mimeType,
-      source_audio: audioFile.name,
-      source_timestamp: sample.startHms,
+      audioBase64: sample ? sample.audioBase64 : undefined,
+      mimeType: sample ? sample.mimeType : undefined,
+      source_audio: sample ? audioFile.name : undefined,
+      source_timestamp: sample ? sample.startHms : undefined,
     });
 
     if (replaceUnknownId && replaceUnknownId.trim()) {
@@ -546,7 +663,10 @@ export default function App() {
       await replaceUnknownSpeakerInHistory(currentHistoryId, targetId, cleanName);
     }
 
-    await refreshSpeakersAndHistory();
+    await refreshSpeakersAndHistory(false);
+    setSelectedMemberNames((prev) =>
+      prev.includes(cleanName) ? prev : [...prev, cleanName]
+    );
     return sample;
   }
 
@@ -556,6 +676,7 @@ export default function App() {
     setIsRegisteringSpeaker(true);
     try {
       await executeSpeakerRegistration({
+        attachVoice: regAttachVoice,
         startTimeStr: regStartTime,
         nameStr: regName,
         roleStr: regRole,
@@ -563,8 +684,9 @@ export default function App() {
         replaceUnknownId: regReplaceId,
       });
       showToast(
-        `話者「${regName.trim()}」の12秒声紋を記憶しました！` +
-          (regReplaceId ? `（${regReplaceId} を一括置換済み）` : '')
+        regAttachVoice
+          ? `話者「${regName.trim()}」を12秒声紋付きで記憶しました！`
+          : `話者「${regName.trim()}」を事前参加者として登録しました（補足説明から話者推測可能）！`
       );
       setRegName('');
       setRegRole('');
@@ -587,6 +709,7 @@ export default function App() {
     setIsRegisteringSpeaker(true);
     try {
       await executeSpeakerRegistration({
+        attachVoice: Boolean(audioFile),
         startTimeStr: info.timestamp || unknownItem.timestamp,
         nameStr: info.name,
         roleStr: info.role || '',
@@ -594,7 +717,7 @@ export default function App() {
         replaceUnknownId: unknownItem.speakerId,
       });
       showToast(
-        `${unknownItem.speakerId} を「${info.name.trim()}」として12秒声紋登録し、議事録・文字起こし内を一括置換しました！`
+        `${unknownItem.speakerId} を「${info.name.trim()}」として登録し、議事録・文字起こし内を一括置換しました！`
       );
     } catch (err) {
       setErrorMessage(err.message);
@@ -641,7 +764,7 @@ export default function App() {
             await saveSpeakerProfile(item);
           }
         }
-        await refreshSpeakersAndHistory();
+        await refreshSpeakersAndHistory(true);
         showToast(`${list.length}名の話者プロフィールをインポートしました！`);
       } catch (err) {
         setErrorMessage(`インポート失敗: ${err.message}`);
@@ -668,7 +791,7 @@ export default function App() {
                   AI音声議事録スタジオ
                 </h1>
                 <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-medium">
-                  最大6時間・声紋記憶対応
+                  最大6時間・声紋＆文脈推測対応
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -704,16 +827,16 @@ export default function App() {
 
             <span className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-emerald-400" />
-              記憶話者: <strong className="text-white">{speakers.length}名</strong>
+              登録話者: <strong className="text-white">{speakers.length}名</strong>
             </span>
           </div>
         </div>
 
-        {/* ナビゲーションタブ（3タブ構成・設定タブ廃止） */}
+        {/* ナビゲーションタブ */}
         <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto">
           {[
             { id: 'pipeline', label: '議事録生成パイプライン', icon: Sparkles },
-            { id: 'speakers', label: `話者記憶・声紋管理 (${speakers.length})`, icon: Users },
+            { id: 'speakers', label: `参加者・話者記憶管理 (${speakers.length})`, icon: Users },
             { id: 'history', label: `生成履歴 (${historyItems.length})`, icon: History },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -770,7 +893,7 @@ export default function App() {
            ================================================================== */}
         {activeTab === 'pipeline' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* 左カラム：音声入力・参加者フィルタ・実行コントロール */}
+            {/* 左カラム：音声入力・参加者一覧登録＆選択・実行コントロール */}
             <div className="lg:col-span-5 space-y-5">
               {/* Step 1: 音声ソース選択カード */}
               <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
@@ -895,7 +1018,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* 選択済み音声プレビュー & 内蔵プレイヤー */}
                 {audioFile && (
                   <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -926,13 +1048,12 @@ export default function App() {
                         className="text-indigo-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
                       >
                         <Scissors className="w-3.5 h-3.5" />
-                        この時刻から12秒声紋を登録する
+                        この時刻から12秒声紋を追加
                       </button>
                     </div>
                   </div>
                 )}
 
-                {/* 会議タイトル入力 */}
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
                     会議名（議事録タイトル＆保存ファイル名）
@@ -947,15 +1068,145 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Step 2: 参加メンバー声紋フィルタ (--members) */}
-              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Users className="w-4 h-4 text-emerald-400" />
-                    2. 参加メンバー声紋フィルタ（話者記憶照合）
-                  </h2>
-                  {speakers.length > 0 && (
-                    <div className="flex gap-2 text-xs">
+              {/* Step 2: 会議参加者の選択＆インライン登録（過去登録から選択 + 新規追加・補足説明） */}
+              <section className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Users className="w-4 h-4 text-emerald-400" />
+                      2. 今回の会議の参加者（選択＆新規登録）
+                    </h2>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      登録した参加者の「補足説明」と「声紋」の両方を使ってAIが話者を推測・識別します
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingSpeakerName(null);
+                        setInlineName('');
+                        setInlineRole('');
+                        setInlineNotes('');
+                        setShowInlineAddForm((v) => !v);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      参加者を登録
+                    </button>
+                  </div>
+                </div>
+
+                {/* インライン参加者登録フォーム（1名登録 / 複数名一括登録） */}
+                {showInlineAddForm && (
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-emerald-300">
+                        {editingSpeakerName
+                          ? `「${editingSpeakerName}」の補足情報を編集`
+                          : '新しい参加者を登録（声紋なしでもOK）'}
+                      </span>
+                      {!editingSpeakerName && (
+                        <button
+                          type="button"
+                          onClick={() => setInlineBulkMode((v) => !v)}
+                          className="text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <ListPlus className="w-3.5 h-3.5" />
+                          {inlineBulkMode ? '1名ずつ登録へ' : '複数人まとめて登録'}
+                        </button>
+                      )}
+                    </div>
+
+                    {inlineBulkMode ? (
+                      <form onSubmit={handleInlineBulkAddParticipants} className="space-y-2.5">
+                        <p className="text-[11px] text-slate-400">
+                          1行につき1名、「氏名 / 役職・所属 / 補足説明（AIが話者を推測するための特徴）」を入力してください：
+                        </p>
+                        <textarea
+                          rows={4}
+                          value={inlineBulkText}
+                          onChange={(e) => setInlineBulkText(e.target.value)}
+                          placeholder={
+                            '田中太郎 / 開発部長 / 進行役、男性で低めの声、サーバーや予算の決定権者\n佐藤花子 / 営業担当 / 女性、クライアントの要望や納期についてよく話す'
+                          }
+                          className="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowInlineAddForm(false)}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer"
+                          >
+                            キャンセル
+                          </button>
+                          <button
+                            type="submit"
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white cursor-pointer"
+                          >
+                            まとめて一覧に追加
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <form onSubmit={handleInlineAddSingleParticipant} className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            required
+                            disabled={Boolean(editingSpeakerName)}
+                            value={inlineName}
+                            onChange={(e) => setInlineName(e.target.value)}
+                            placeholder="氏名 *（例: 田中太郎）"
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white disabled:opacity-60"
+                          />
+                          <input
+                            type="text"
+                            value={inlineRole}
+                            onChange={(e) => setInlineRole(e.target.value)}
+                            placeholder="役職・所属（例: 開発部長）"
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
+                          />
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={inlineNotes}
+                          onChange={(e) => setInlineNotes(e.target.value)}
+                          placeholder="補足説明・AI推測ヒント（例: 進行役・低めの男性ボイス、インフラ費用や開発スケジュールについて指示を出す立場）"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowInlineAddForm(false);
+                              setEditingSpeakerName(null);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer"
+                          >
+                            閉じる
+                          </button>
+                          <button
+                            type="submit"
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white cursor-pointer"
+                          >
+                            {editingSpeakerName ? '更新する' : '登録して参加者に追加'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                )}
+
+                {/* 過去登録済み参加者の一覧・選択 */}
+                {speakers.length > 0 && (
+                  <div className="flex items-center justify-between text-xs text-slate-400">
+                    <span>
+                      選択中: <strong className="text-emerald-300">{selectedMemberNames.length}</strong> / {speakers.length}名
+                    </span>
+                    <div className="flex gap-2">
                       <button
                         type="button"
                         onClick={() => setSelectedMemberNames(speakers.map((s) => s.name))}
@@ -972,46 +1223,80 @@ export default function App() {
                         クリア
                       </button>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 {speakers.length === 0 ? (
-                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-800/80 text-xs text-slate-400">
-                    現在登録されている声紋はありません。初回はこのまま実行すると、未登録メンバーが{' '}
-                    <code className="text-amber-300">未知の話者A</code>,{' '}
-                    <code className="text-amber-300">未知の話者B</code>{' '}
-                    として自動識別され、文字起こし完了後にワンクリックで声紋記憶できます。
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800/80 text-xs text-slate-400 space-y-1.5">
+                    <p>まだ参加者が登録されていません。</p>
+                    <p>
+                      右上の <strong className="text-emerald-300">「＋ 参加者を登録」</strong> から事前に氏名・役職・補足説明を登録しておくと、AIがその情報をもとに話者を推測しながら高精度に書き出します（未登録のまま実行して後から登録することも可能です）。
+                    </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-1">
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                     {speakers.map((sp) => {
                       const checked = selectedMemberNames.includes(sp.name);
+                      const hasVoice = Boolean(sp.audioBase64);
                       return (
-                        <label
+                        <div
                           key={sp.name}
-                          className={`p-2.5 rounded-xl border text-xs flex items-start gap-2.5 cursor-pointer transition ${
+                          className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 transition ${
                             checked
                               ? 'bg-emerald-500/10 border-emerald-500/40 text-white'
                               : 'bg-slate-950 border-slate-800 text-slate-400'
                           }`}
                         >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedMemberNames((prev) => [...prev, sp.name]);
-                              } else {
-                                setSelectedMemberNames((prev) => prev.filter((n) => n !== sp.name));
-                              }
-                            }}
-                            className="mt-0.5 accent-emerald-500"
-                          />
-                          <div className="truncate">
-                            <div className="font-semibold truncate">{sp.name}</div>
-                            {sp.role && <div className="text-slate-400 truncate">{sp.role}</div>}
-                          </div>
-                        </label>
+                          <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedMemberNames((prev) => [...prev, sp.name]);
+                                } else {
+                                  setSelectedMemberNames((prev) =>
+                                    prev.filter((n) => n !== sp.name)
+                                  );
+                                }
+                              }}
+                              className="mt-0.5 accent-emerald-500 shrink-0"
+                            />
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-white">{sp.name}</span>
+                                {sp.role && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300">
+                                    {sp.role}
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    hasVoice
+                                      ? 'bg-indigo-500/20 text-indigo-300'
+                                      : 'bg-amber-500/15 text-amber-300'
+                                  }`}
+                                >
+                                  {hasVoice ? '🎤 声紋登録済' : '📝 補足から推測'}
+                                </span>
+                              </div>
+                              {sp.notes && (
+                                <p className="text-[11px] text-slate-400 line-clamp-2">
+                                  {sp.notes}
+                                </p>
+                              )}
+                            </div>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => startInlineEditParticipant(sp)}
+                            className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                            title="補足説明を編集"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -1073,7 +1358,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* チャンク別レジューム＆無音スキップ進捗リスト */}
                 {chunkStatuses.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-xs text-slate-400">
@@ -1123,19 +1407,16 @@ export default function App() {
 
             {/* 右カラム：未知の話者ワンクリック登録バナー ＆ 議事録・中間要約・全文文字起こしビュー */}
             <div className="lg:col-span-7 space-y-5">
-              {/* 未知の話者が検出された場合の声紋記憶＆一括置換カード */}
               {detectedUnknownSpeakers.length > 0 && (
                 <section className="p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-amber-300 flex items-center gap-2">
-                        <UserPlus className="w-4 h-4" />
-                        未登録の話者（{detectedUnknownSpeakers.length}名）が検出されました
-                      </h3>
-                      <p className="text-xs text-amber-200/80 mt-0.5">
-                        お名前と役職を入力して「12秒声紋記憶＆実名に一括置換」を押すと、該当時刻から12秒の声紋を切り出して記憶し、議事録内の仮IDを実名へ一括更新します。
-                      </p>
-                    </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                      <UserPlus className="w-4 h-4" />
+                      未登録の話者（{detectedUnknownSpeakers.length}名）が検出されました
+                    </h3>
+                    <p className="text-xs text-amber-200/80 mt-0.5">
+                      お名前・役職・補足説明を入力して「記憶＆実名に一括置換」を押すと、該当箇所から12秒の声紋も切り出して記憶し、議事録内の仮IDを実名へ一括更新します。
+                    </p>
                   </div>
 
                   <div className="space-y-2.5">
@@ -1158,14 +1439,16 @@ export default function App() {
                               </span>
                               <span className="text-slate-400">（発言 {uk.count} 回）</span>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => seekAudioToTimestamp(uk.timestamp)}
-                              className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 flex items-center gap-1 cursor-pointer"
-                            >
-                              <Volume2 className="w-3.5 h-3.5" />
-                              代表箇所 [{uk.timestamp}] を再生して声を確認
-                            </button>
+                            {audioFile && (
+                              <button
+                                type="button"
+                                onClick={() => seekAudioToTimestamp(uk.timestamp)}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 flex items-center gap-1 cursor-pointer"
+                              >
+                                <Volume2 className="w-3.5 h-3.5" />
+                                代表箇所 [{uk.timestamp}] を再生して声を確認
+                              </button>
+                            )}
                           </div>
 
                           <p className="text-xs text-slate-300 italic bg-slate-900 px-3 py-1.5 rounded-lg border border-slate-800">
@@ -1206,7 +1489,7 @@ export default function App() {
                                   [uk.speakerId]: { ...formVal, role: e.target.value },
                                 }))
                               }
-                              placeholder="役職・所属（例: 営業部長）"
+                              placeholder="役職・補足（例: 営業部長）"
                               className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
                             />
                             <button
@@ -1216,7 +1499,7 @@ export default function App() {
                               className="sm:col-span-4 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1 cursor-pointer"
                             >
                               <Scissors className="w-3.5 h-3.5" />
-                              12秒声紋記憶＆実名に一括置換
+                              記憶＆実名に一括置換
                             </button>
                           </div>
                         </div>
@@ -1385,7 +1668,7 @@ export default function App() {
         )}
 
         {/* ==================================================================
-            タブ2: 話者記憶 (Speaker Memory) & 声紋登録
+            タブ2: 参加者事前登録 & 話者記憶・声紋管理
            ================================================================== */}
         {activeTab === 'speakers' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1394,87 +1677,15 @@ export default function App() {
                 onSubmit={handleRegisterSpeakerFormSubmit}
                 className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4"
               >
-                <h2 className="text-base font-bold text-white flex items-center gap-2">
-                  <Scissors className="w-4 h-4 text-indigo-400" />
-                  12秒声紋サンプル切り出し＆話者記憶登録
-                </h2>
-                <p className="text-xs text-slate-400">
-                  指定した開始時刻から12秒間の声紋サンプル（モノラル・16kHz）を切り出し、話者メモリに登録します。
-                </p>
-
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-300 font-medium">
-                      対象音声: {audioFile ? audioFile.name : '未選択'}
-                    </span>
-                    <label className="text-indigo-400 hover:underline cursor-pointer">
-                      別の音声を選択
-                      <input
-                        type="file"
-                        accept="audio/*,video/mp4,video/webm,.mp3,.wav,.m4a"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) setAudioFile(f);
-                        }}
-                      />
-                    </label>
-                  </div>
-
-                  {audioFile && (
-                    <>
-                      <audio
-                        src={audioUrl}
-                        controls
-                        onTimeUpdate={(e) => setCurrentPlayTime(e.currentTarget.currentTime)}
-                        className="w-full h-9"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setRegStartTime(formatHms(currentPlayTime))}
-                        className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-indigo-300 font-medium cursor-pointer"
-                      >
-                        現在の再生位置 [{formatHms(currentPlayTime)}] を開始時刻にセット
-                      </button>
-                    </>
-                  )}
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <UserPlus className="w-4 h-4 text-indigo-400" />
+                    参加者・話者の新規登録 / 更新
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    音声がなくても「氏名・役職・補足説明」だけで事前登録でき、AIがその補足情報をもとに文字起こし時の話者を推測します。音声があれば12秒声紋も紐付けられます。
+                  </p>
                 </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">
-                      開始時刻 (HH:MM:SS) *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={regStartTime}
-                      onChange={(e) => setRegStartTime(e.target.value)}
-                      placeholder="00:12:34"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm font-mono text-white"
-                    />
-                  </div>
-                  <div className="flex items-end">
-                    <button
-                      type="button"
-                      onClick={handlePreviewVoiceSample}
-                      className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Volume2 className="w-4 h-4 text-indigo-400" />
-                      12秒切り出し試聴
-                    </button>
-                  </div>
-                </div>
-
-                {regPreviewSample && (
-                  <div className="p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/30 space-y-1.5">
-                    <div className="text-xs text-indigo-200 flex justify-between">
-                      <span>切り出しプレビュー ({regPreviewSample.startHms}〜 12秒間)</span>
-                      <span>{regPreviewSample.sizeKb.toFixed(1)} KB</span>
-                    </div>
-                    <audio src={regPreviewSample.previewUrl} controls className="w-full h-8" />
-                  </div>
-                )}
 
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">氏名（必須） *</label>
@@ -1501,15 +1712,103 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
-                    声質・担当領域などの特徴メモ（任意）
+                    補足説明・AIが話者を推測するためのヒント（任意）
                   </label>
-                  <input
-                    type="text"
+                  <textarea
+                    rows={3}
                     value={regNotes}
                     onChange={(e) => setRegNotes(e.target.value)}
-                    placeholder="例: 落ち着いた低音、技術判断・アーキテクチャ担当"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
+                    placeholder="例: 進行役・ファシリテーター。低めの男性ボイス。主にシステム開発の予算やリリース日程について意思決定する立場。「要するに」が口癖。"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500"
                   />
+                </div>
+
+                {/* 声紋（12秒）切り出しを紐付けるオプション */}
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                  <label className="flex items-center gap-2 text-xs font-semibold text-indigo-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={regAttachVoice}
+                      onChange={(e) => setRegAttachVoice(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    音声から12秒間の声紋サンプルを切り出して紐付ける（任意）
+                  </label>
+
+                  {regAttachVoice && (
+                    <div className="space-y-3 pt-1 border-t border-slate-800/80">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-300 font-medium truncate">
+                          対象音声: {audioFile ? audioFile.name : '未選択'}
+                        </span>
+                        <label className="text-indigo-400 hover:underline cursor-pointer shrink-0">
+                          別の音声を選択
+                          <input
+                            type="file"
+                            accept="audio/*,video/mp4,video/webm,.mp3,.wav,.m4a"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) setAudioFile(f);
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      {audioFile && (
+                        <>
+                          <audio
+                            src={audioUrl}
+                            controls
+                            onTimeUpdate={(e) => setCurrentPlayTime(e.currentTarget.currentTime)}
+                            className="w-full h-9"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setRegStartTime(formatHms(currentPlayTime))}
+                            className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-indigo-300 font-medium cursor-pointer"
+                          >
+                            現在の再生位置 [{formatHms(currentPlayTime)}] を開始時刻にセット
+                          </button>
+                        </>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            開始時刻 (HH:MM:SS)
+                          </label>
+                          <input
+                            type="text"
+                            value={regStartTime}
+                            onChange={(e) => setRegStartTime(e.target.value)}
+                            placeholder="00:12:34"
+                            className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                          />
+                        </div>
+                        <div className="flex items-end">
+                          <button
+                            type="button"
+                            onClick={handlePreviewVoiceSample}
+                            className="w-full py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
+                            12秒切り出し試聴
+                          </button>
+                        </div>
+                      </div>
+
+                      {regPreviewSample && (
+                        <div className="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 space-y-1.5">
+                          <div className="text-[11px] text-indigo-200 flex justify-between">
+                            <span>切り出しプレビュー ({regPreviewSample.startHms}〜 12秒間)</span>
+                            <span>{regPreviewSample.sizeKb.toFixed(1)} KB</span>
+                          </div>
+                          <audio src={regPreviewSample.previewUrl} controls className="w-full h-8" />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1531,7 +1830,9 @@ export default function App() {
                   className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
-                  声紋（12秒）を切り出して話者メモリに登録
+                  {regAttachVoice
+                    ? '12秒声紋を切り出して話者メモリに登録'
+                    : '参加者情報（補足説明）を登録'}
                 </button>
               </form>
             </div>
@@ -1542,10 +1843,10 @@ export default function App() {
                   <div>
                     <h2 className="text-base font-bold text-white flex items-center gap-2">
                       <Users className="w-4 h-4 text-emerald-400" />
-                      登録済み話者メモリ一覧 ({speakers.length}名)
+                      登録済み参加者・話者メモリ一覧 ({speakers.length}名)
                     </h2>
                     <p className="text-xs text-slate-400">
-                      登録された声紋データはブラウザ内 (IndexedDB) に永続保存され、次回以降の文字起こし時に自動照合されます。
+                      登録済みメンバーは次回の文字起こし時にワンクリックで呼び出して、声紋と補足説明から話者を自動識別できます。
                     </p>
                   </div>
 
@@ -1584,7 +1885,7 @@ export default function App() {
 
                 {speakers.length === 0 ? (
                   <div className="p-8 text-center rounded-xl bg-slate-950 border border-slate-800 text-slate-400 text-sm">
-                    まだ登録済みの話者がいません。左のフォームまたは議事録生成後の「未知の話者」カードから登録してください。
+                    まだ登録済みの参加者がいません。左のフォームから氏名・役職・補足説明を事前登録してください。
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -1593,19 +1894,30 @@ export default function App() {
                         key={sp.name}
                         className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                       >
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
+                        <div className="space-y-1 flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-white text-sm">{sp.name}</span>
                             {sp.role && (
                               <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                                 {sp.role}
                               </span>
                             )}
+                            <span
+                              className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                                sp.audioBase64
+                                  ? 'bg-indigo-500/20 text-indigo-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                              }`}
+                            >
+                              {sp.audioBase64 ? '🎤 声紋登録済' : '📝 補足情報のみ（文脈推測）'}
+                            </span>
                           </div>
-                          {sp.notes && <p className="text-xs text-slate-400">{sp.notes}</p>}
+                          {sp.notes && <p className="text-xs text-slate-300">{sp.notes}</p>}
                           <p className="text-[11px] text-slate-500">
-                            切り出し元: {sp.source_audio || '-'} [{sp.source_timestamp || '-'}] · 更新:{' '}
-                            {sp.updated_at ? new Date(sp.updated_at).toLocaleString('ja-JP') : '-'}
+                            {sp.audioBase64
+                              ? `切り出し元: ${sp.source_audio || '-'} [${sp.source_timestamp || '-'}] · `
+                              : ''}
+                            更新: {sp.updated_at ? new Date(sp.updated_at).toLocaleString('ja-JP') : '-'}
                           </p>
                         </div>
 
@@ -1619,9 +1931,26 @@ export default function App() {
                           )}
                           <button
                             type="button"
+                            onClick={() => {
+                              setRegName(sp.name);
+                              setRegRole(sp.role || '');
+                              setRegNotes(sp.notes || '');
+                              setRegAttachVoice(Boolean(audioFile));
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+                            title="編集または声紋を追加"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            編集/声紋追加
+                          </button>
+                          <button
+                            type="button"
                             onClick={async () => {
                               await deleteSpeakerProfile(sp.name);
-                              await refreshSpeakersAndHistory();
+                              await refreshSpeakersAndHistory(false);
+                              setSelectedMemberNames((prev) =>
+                                prev.filter((n) => n !== sp.name)
+                              );
                               showToast(`話者「${sp.name}」を削除しました`);
                             }}
                             className="p-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 cursor-pointer"
@@ -1704,7 +2033,7 @@ export default function App() {
                         type="button"
                         onClick={async () => {
                           await deleteHistoryItem(item.id);
-                          await refreshSpeakersAndHistory();
+                          await refreshSpeakersAndHistory(false);
                         }}
                         className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 cursor-pointer"
                       >
