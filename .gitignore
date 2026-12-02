@@ -29,3 +29,6 @@ Thumbs.db
 # 議事録の中身は公開リポジトリに送らない（2026-12-01）
 minutes_output/*
 !minutes_output/.gitkeep
+
+# Antigravity 設定バックアップ
+.agents_backup_*/
